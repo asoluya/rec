@@ -1567,7 +1567,22 @@ impl<'a> Pages<'a> {
                     self.app.system_stopped(why);
                 }
             }
-            Work::Menu | Work::Exit | Work::Fastboot | Work::PromptWipeData | Work::Unsupported(_) => {}
+            // An ordinary start asks for nothing. A screen lock kept from
+            // before opens the data partition on its own, so the recovery
+            // comes up with the user's files already open and nothing
+            // typed: the state says the opening is under way (so entering
+            // the decrypt page while it runs asks for nothing more), and
+            // when the opening ends, decrypt_told takes the kept lock to
+            // the files still closed, as it does from the page.
+            Work::Menu => {
+                if self.remembered.is_some() {
+                    skyward_sys::kmsg("the data partition is opened at this start, with the screen lock kept from before")?;
+                    self.app.state.data = Data::Opening;
+                    self.app.refresh();
+                    self.decryptor = Some(Decryptor::start(decrypt::Job::Open)?);
+                }
+            }
+            Work::Exit | Work::Fastboot | Work::PromptWipeData | Work::Unsupported(_) => {}
         }
         // A switch asked for finishes one cut off before itself; fastboot leaves
         // /metadata to fastbootd until the recovery's pages come up.
