@@ -42,7 +42,7 @@ done < <(node -e 'const fs=require("fs"); const j=JSON.parse(fs.readFileSync(pro
 [[ ${#assets[@]} -gt 0 ]] || { print -u2 "the release names no aarch64 LKM or ksud"; exit 1; }
 
 mkdir -p "$dest"
-rm -f "$dest"/lkm-aarch64-*_kernelsu.ko "$dest"/ksud-aarch64-linux-android "$dest"/KernelSU.apk
+rm -f "$dest"/lkm-aarch64-*_kernelsu.ko(N) "$dest"/ksud-aarch64-linux-android "$dest"/KernelSU.apk
 for name in $assets; do
   out=$name
   [[ $name == *.apk ]] && out=KernelSU.apk
