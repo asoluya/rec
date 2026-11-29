@@ -176,6 +176,20 @@ impl App {
                     return vec![Effect::ReadKoPlace(place, up)];
                 }
             }
+            // Back from a folder of the package site climbs it first, as
+            // in a place; a download under way goes on without its page.
+            Screen::Packages => {
+                if self.state.pkg_path != alist::ROOT {
+                    return self.pkg_up();
+                }
+            }
+            Screen::PackageFolder => {
+                if let Some(up) = self.state.pkg_folder.up() {
+                    return vec![Effect::ReadPkgFolder(up)];
+                }
+                // Leaving without choosing puts the package down.
+                self.state.pkg_picked = None;
+            }
             Screen::FileSearch => {
                 self.state.files_query.clear();
                 self.state.files.set_query("");
@@ -406,6 +420,14 @@ impl App {
                 self.state.skyward_check = SkywardCheck::Asking;
                 vec![Effect::CheckSkyward]
             }
+            // The packages page asks the site for the folder it shows as
+            // it opens, once a network is joined and nothing has been
+            // heard; a folder that could not be read is asked for again.
+            Screen::Packages if matches!(self.state.pkg_listing, PkgListing::Idle | PkgListing::Failed(_)) && self.state.online() => {
+                self.state.pkg_listing = PkgListing::Loading;
+                vec![Effect::ListPackages(self.state.pkg_path.clone())]
+            }
+            Screen::PackageFolder => vec![Effect::ReadPkgFolder(self.state.pkg_folder.path.clone())],
             Screen::Wlan if self.state.wlan.as_ref().is_some_and(|w| w.power == Power::On) => vec![Effect::ScanWlan],
             _ => Vec::new(),
         }

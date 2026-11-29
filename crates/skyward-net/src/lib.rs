@@ -1,3 +1,4 @@
+pub mod alist;
 pub mod dhcp;
 pub mod dns;
 pub mod download;

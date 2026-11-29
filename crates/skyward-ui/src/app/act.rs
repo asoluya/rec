@@ -587,6 +587,7 @@ impl App {
                     return vec![match screen {
                         Screen::Choose(place) => Effect::ReadPlace(place, path),
                         Screen::ChooseKo(place) => Effect::ReadKoPlace(place, path),
+                        Screen::PackageFolder => Effect::ReadPkgFolder(path),
                         _ => Effect::ReadDir(path),
                     }];
                 }
@@ -721,6 +722,85 @@ impl App {
                 let name = self.state.newest().expect("the package installed is the newest system's").name.clone();
                 let Have::Whole(size) = self.state.have else { unreachable!("only a whole package is offered to install") };
                 return self.install_file(Place::Storage, format!("{DOWNLOADS}/{name}"), size, now);
+            }
+            Action::PackageEntry(i) => {
+                let PkgListing::Ready(entries) = &self.state.pkg_listing else { return Vec::new() };
+                let Some(entry) = entries.get(i).cloned() else { return Vec::new() };
+                if entry.dir {
+                    let path = alist::child(&self.state.pkg_path, &entry.name);
+                    self.state.pkg_path = path.clone();
+                    self.state.pkg_listing = PkgListing::Loading;
+                    self.refresh();
+                    return vec![Effect::ListPackages(path)];
+                }
+                if self.state.downloading_package() {
+                    self.say(l.among("正在下载一个包，请先停止它", "正在下載一個包，請先停止它", "A package is downloading; stop it first"), now);
+                    return Vec::new();
+                }
+                // The package goes to internal storage, which the decrypt
+                // page opens, over a network the WLAN page joins.
+                if !self.state.data.storage_open() {
+                    self.open(Screen::Decrypt);
+                    return self.arrive_at(Screen::Decrypt);
+                }
+                if !self.state.online() {
+                    self.open(Screen::Wlan);
+                    return self.arrive_at(Screen::Wlan);
+                }
+                self.state.pkg_picked = Some(entry);
+                self.open(Screen::PackageFolder);
+                return self.arrive_at(Screen::PackageFolder);
+            }
+            Action::PackageUp => return self.pkg_up(),
+            // Asking takes a network, which the WLAN page joins.
+            Action::PackageReload => {
+                if !self.state.online() {
+                    self.open(Screen::Wlan);
+                    return self.arrive_at(Screen::Wlan);
+                }
+                if self.state.pkg_listing != PkgListing::Loading {
+                    self.state.pkg_listing = PkgListing::Loading;
+                    self.refresh();
+                    return vec![Effect::ListPackages(self.state.pkg_path.clone())];
+                }
+            }
+            Action::PackageFolderEntry(i) => {
+                let screen = self.screen();
+                let folder = self.state.folder(screen);
+                let entry = folder.entry(i).clone();
+                let path = folder.inside(&entry.name);
+                match entry.kind {
+                    FileKind::Folder { .. } | FileKind::Link { folder: true, .. } => {
+                        let scroll = self.top().1;
+                        self.state.folder_mut(screen).leave(scroll);
+                        return vec![Effect::ReadPkgFolder(path)];
+                    }
+                    _ => unreachable!("a package's folder lists folders alone"),
+                }
+            }
+            Action::PackageHere => {
+                let picked = self.state.pkg_picked.clone().expect("a package is chosen while its folder is");
+                let into = self.state.pkg_folder.path.clone();
+                self.state.pkg_job = Some(DownloadJob { progress: None, rate: 0, outcome: None, stopping: false });
+                self.state.pkg_saved = None;
+                self.leave(true);
+                self.stack.pop();
+                self.settle_page();
+                self.refresh();
+                let path = alist::child(&self.state.pkg_path, &picked.name);
+                return vec![Effect::DownloadPackage { path, name: picked.name, size: picked.size, into }];
+            }
+            Action::StopPackageDownload => {
+                let job = self.state.pkg_job.as_mut().expect("only a download under way is stopped");
+                if job.outcome.is_none() && !job.stopping {
+                    job.stopping = true;
+                    self.refresh();
+                    return vec![Effect::StopPackageDownload];
+                }
+            }
+            Action::InstallPackage => {
+                let (path, size) = self.state.pkg_saved.clone().expect("only a package downloaded is offered to install");
+                return self.install_file(Place::Storage, path, size, now);
             }
             // Asking takes a network, which the WLAN page joins.
             Action::CheckSkyward => {

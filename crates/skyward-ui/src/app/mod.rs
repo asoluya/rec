@@ -25,6 +25,7 @@ use crate::theme::Theme;
 use crate::widgets::{self, Bar, Bolt, Cap, Layer, WlanMark};
 use skyward_info::DeviceInfo;
 use skyward_install::{Event, ImageKind, Outcome, Place as FlashPlace, Reflash, Refusal, Stage, Target as FlashTarget};
+use skyward_net::alist::{self, Entry as PkgEntry};
 use skyward_net::download::{Failure, Progress};
 use skyward_net::github::{Build, Newest};
 use skyward_net::release::{Release, Unanswered};
@@ -46,6 +47,7 @@ mod keys;
 mod manager;
 mod mount;
 mod nav;
+mod packages;
 mod power;
 mod prefs;
 mod reboot;
@@ -72,6 +74,7 @@ pub use frame::*;
 pub use install::*;
 pub use manager::*;
 pub use mount::*;
+pub use packages::*;
 pub use prefs::*;
 pub use reboot::*;
 pub use relabel::*;
@@ -182,6 +185,12 @@ pub enum Screen {
     /// Skyward's newest release, and updating to it: its build for the
     /// phone downloaded and written into the recovery partitions.
     SkywardUpdate,
+    /// The package site's folders, a package in one of them, and
+    /// downloading it into internal storage.
+    Packages,
+    /// The folder of internal storage a package chosen on the packages
+    /// page is downloaded into.
+    PackageFolder,
     /// Skyward's own licence.
     License,
     /// The interface typeface and the terms it is used under.
@@ -474,6 +483,23 @@ pub enum Action {
     UpdateSkyward,
     /// Stop downloading the build.
     StopSkywardUpdate,
+    /// Open the entry at this place in the package site's folder shown: a
+    /// folder to look in, or a package to download.
+    PackageEntry(usize),
+    /// Go up a folder of the package site.
+    PackageUp,
+    /// Ask the package site for the folder shown again, after it could
+    /// not be read.
+    PackageReload,
+    /// Open the entry at this place in the folder a package is downloaded
+    /// into: a folder to look in.
+    PackageFolderEntry(usize),
+    /// Download the package chosen into the folder shown.
+    PackageHere,
+    /// Stop downloading a package from the site.
+    StopPackageDownload,
+    /// Install the package downloaded from the site.
+    InstallPackage,
     /// A control whose work is not wired up yet; touching it says so.
     Unavailable(&'static str),
 }
@@ -737,6 +763,19 @@ pub enum Effect {
     /// [`App::skyward_ended`].
     UpdateSkyward(Build),
     StopSkywardUpdate,
+    /// List the folder at this path of the package site, telling what it
+    /// holds with [`App::packages_listed`].
+    ListPackages(String),
+    /// List the folder at this path from the top of internal storage, to
+    /// choose where a package is downloaded to, telling what it holds
+    /// with [`App::set_pkg_folder`].
+    ReadPkgFolder(String),
+    /// Download the package at `path` of the package site, `name` of
+    /// `size` bytes, into the folder `into` from the top of internal
+    /// storage, telling how it goes with [`App::package_progress`] and
+    /// [`App::package_ended`].
+    DownloadPackage { path: String, name: String, size: u64, into: String },
+    StopPackageDownload,
     /// Merge the update that waits in the slot the phone runs from,
     /// telling how it goes with [`App::set_update`].
     Merge,

@@ -5,6 +5,7 @@ use crate::haptics::Haptics;
 use crate::input::{ Event, Inputs, monotonic_ms};
 use crate::merge;
 use crate::modules;
+use crate::packages;
 use crate::partwork;
 use crate::pty;
 use crate::readings::{Reading, Readings};
@@ -348,6 +349,15 @@ fn list(app: &mut App, folder: String) -> Result<()> {
 fn list_place(app: &mut App, place: Place, folder: String) -> Result<()> {
     let files = read_folder(&in_place(place, &folder)).map_err(|e| format!("{e:#}"));
     app.set_place(place, folder, files, unix_now()?);
+    Ok(())
+}
+
+/// Read a folder of internal storage to choose where a package is
+/// downloaded to, as it is now; `folder` is its path from the top of
+/// the storage.
+fn list_pkg_folder(app: &mut App, folder: String) -> Result<()> {
+    let files = read_folder(&in_place(Place::Storage, &folder)).map_err(|e| format!("{e:#}"));
+    app.set_pkg_folder(folder, files, unix_now()?);
     Ok(())
 }
 
@@ -1262,6 +1272,9 @@ struct Pages<'a> {
     /// Asking GitHub for Skyward's newest release, and updating to it.
     skyward_checker: Option<updates::Worker>,
     skyward_updater: Option<updates::Worker>,
+    /// Browsing the package site, and downloading a package from it.
+    pkg_lister: Option<packages::Worker>,
+    pkg_loader: Option<packages::Worker>,
     /// Writing KernelSU into the current slot.
     root_worker: Option<root::Worker>,
     /// Writing Magisk into the current slot.
@@ -1506,6 +1519,8 @@ impl<'a> Pages<'a> {
             downloader: None,
             skyward_checker: None,
             skyward_updater: None,
+            pkg_lister: None,
+            pkg_loader: None,
             root_worker: None,
             magisk_worker: None,
             modules_worker: None,
@@ -1725,6 +1740,7 @@ impl<'a> Pages<'a> {
         self.keep_settings(now)?;
         self.updates_told(now)?;
         self.skyward_told(now)?;
+        self.packages_told(now)?;
         self.root_told(now)?;
         self.magisk_told(now)?;
         self.modules_told(now);
@@ -1923,6 +1939,12 @@ impl<'a> Pages<'a> {
         }
         if let Some(u) = &self.skyward_updater {
             fds.push(u.fd());
+        }
+        if let Some(p) = &self.pkg_lister {
+            fds.push(p.fd());
+        }
+        if let Some(p) = &self.pkg_loader {
+            fds.push(p.fd());
         }
         if let Some(r) = &self.root_worker {
             fds.push(r.fd());
@@ -2696,6 +2718,43 @@ impl Pages<'_> {
         Ok(())
     }
 
+    /// What browsing the package site, and downloading a package from
+    /// it, told.
+    fn packages_told(&mut self, now: u64) -> Result<()> {
+        let told = self.pkg_lister.as_ref().map(packages::Worker::events).unwrap_or_default();
+        let mut listed = false;
+        for ev in told {
+            let packages::Event::Listed(answer) = ev else { unreachable!("listing the site downloads nothing") };
+            self.app.packages_listed(answer);
+            listed = true;
+        }
+        if listed {
+            self.pkg_lister = None;
+        }
+        let told = self.pkg_loader.as_ref().map(packages::Worker::events).unwrap_or_default();
+        let mut fetched = false;
+        for ev in told {
+            match ev {
+                packages::Event::Progress(progress, rate) => self.app.package_progress(progress, rate),
+                packages::Event::Ended(end, rel) => {
+                    let end = match end {
+                        packages::End::Downloaded => DownloadEnd::Downloaded,
+                        packages::End::Stopped => DownloadEnd::Stopped,
+                        packages::End::Failed(why) => DownloadEnd::Failed(why),
+                    };
+                    skyward_sys::kmsg(&format!("downloading a package from the site ended: {end:?}"))?;
+                    self.app.package_ended(end, rel, now);
+                    fetched = true;
+                }
+                packages::Event::Listed(_) => unreachable!("a download lists nothing"),
+            }
+        }
+        if fetched {
+            self.pkg_loader = None;
+        }
+        Ok(())
+    }
+
     /// What writing KernelSU told: its page follows the stages, and its end
     /// is read again so the page shows what is now on the phone.
     fn root_told(&mut self, now: u64) -> Result<()> {
@@ -3274,6 +3333,20 @@ impl Pages<'_> {
                 self.skyward_updater = Some(updates::Worker::start(task, self.servers.clone())?);
             }
             Effect::StopSkywardUpdate => self.skyward_updater.as_ref().context("Skyward is not being updated")?.stop(),
+            Effect::ListPackages(path) => {
+                ensure!(self.pkg_lister.is_none(), "the package site is being asked already");
+                self.pkg_lister = Some(packages::Worker::start(packages::Task::List { path }, self.servers.clone())?);
+            }
+            Effect::ReadPkgFolder(folder) => list_pkg_folder(&mut self.app, folder)?,
+            Effect::DownloadPackage { path, name, size, into } => {
+                ensure!(self.pkg_loader.is_none(), "a package is being downloaded already");
+                skyward_sys::kmsg(&format!("downloading {name} from the package site into {into:?}"))?;
+                let dest = in_place(Place::Storage, &into).join(&name);
+                let rel = if into.is_empty() { name.clone() } else { format!("{into}/{name}") };
+                let task = packages::Task::Download { path, name, size, dest, rel };
+                self.pkg_loader = Some(packages::Worker::start(task, self.servers.clone())?);
+            }
+            Effect::StopPackageDownload => self.pkg_loader.as_ref().context("there is no package download to stop")?.stop(),
             // Logs that cannot be saved are the page's to report;
             // the recovery carries on.
             Effect::ExportLogs { recovery, kernel, storage } => {

@@ -255,6 +255,22 @@ pub struct State {
     pub skyward_job: Option<SkywardJob>,
     /// How fast data went over the network joined in the last second.
     pub traffic: Traffic,
+    /// The folder of the package site the packages page shows, by its
+    /// path on the site, from [`alist::ROOT`] down.
+    pub pkg_path: String,
+    /// The entries of that folder, as the site last told of them.
+    pub pkg_listing: PkgListing,
+    /// The package chosen on the packages page, the folder of internal
+    /// storage it goes to being chosen.
+    pub pkg_picked: Option<PkgEntry>,
+    /// The folder of internal storage a package is downloaded into, its
+    /// path from the top of the storage.
+    pub pkg_folder: Folder,
+    /// Downloading a package from the site, or how that last ended.
+    pub pkg_job: Option<DownloadJob>,
+    /// The package downloaded, ready to install: its path from the top of
+    /// internal storage, and how many bytes it is.
+    pub pkg_saved: Option<(String, u64)>,
 }
 
 impl Default for State {
@@ -375,6 +391,12 @@ impl Default for State {
             skyward_check: SkywardCheck::Idle,
             skyward_job: None,
             traffic: Traffic::default(),
+            pkg_path: alist::ROOT.into(),
+            pkg_listing: PkgListing::Idle,
+            pkg_picked: None,
+            pkg_folder: Folder::new(""),
+            pkg_job: None,
+            pkg_saved: None,
         }
     }
 }
@@ -397,6 +419,7 @@ impl State {
             Screen::Choose(Place::UsbDrive) => &self.drive,
             Screen::ChooseKo(Place::Storage) => &self.ko_storage,
             Screen::ChooseKo(Place::UsbDrive) => &self.ko_drive,
+            Screen::PackageFolder => &self.pkg_folder,
             other => unreachable!("{other:?} lists no folder"),
         }
     }
@@ -408,6 +431,7 @@ impl State {
             Screen::Choose(Place::UsbDrive) => &mut self.drive,
             Screen::ChooseKo(Place::Storage) => &mut self.ko_storage,
             Screen::ChooseKo(Place::UsbDrive) => &mut self.ko_drive,
+            Screen::PackageFolder => &mut self.pkg_folder,
             other => unreachable!("{other:?} lists no folder"),
         }
     }
@@ -437,6 +461,11 @@ impl State {
     /// Whether the full package is being downloaded.
     pub fn downloading(&self) -> bool {
         self.download.as_ref().is_some_and(|d| d.outcome.is_none())
+    }
+
+    /// Whether a package from the site is being downloaded.
+    pub fn downloading_package(&self) -> bool {
+        self.pkg_job.as_ref().is_some_and(|d| d.outcome.is_none())
     }
 
     /// Skyward's newest release, as GitHub told of it.

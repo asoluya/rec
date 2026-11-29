@@ -1,6 +1,6 @@
 use crate::app::{
     Action, AutoRoot, BackupAt, BackupEnd, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
-    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, KernelSuEnd, Keys, Pick, Place, Region, Rows,
+    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, KernelSuEnd, Keys, Pick, PkgListing, Place, Region, Rows,
     Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Wipe,
     ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SORT_KEYS, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
 };
@@ -20,6 +20,7 @@ use crate::icons::{self, Icon};
 use crate::widgets::{self, Caption, Detail, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
 use skyward_info::{DeviceInfo, VERSION};
 use skyward_install::{Outcome, Place as FlashPlace, Reflash, Refusal, Stage};
+use skyward_net::alist;
 use skyward_net::download::Progress;
 use skyward_net::supplicant::Security;
 use skyward_net::wlan::{Bands, Network, Power, Stage as Joining};
@@ -105,6 +106,8 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Logs => logs(cx),
         Screen::Update => update(cx),
         Screen::SkywardUpdate => skyward_update(cx),
+        Screen::Packages => packages(cx),
+        Screen::PackageFolder => package_folder(cx),
         Screen::License => license(cx),
         Screen::FontLicense => font_license(cx),
         Screen::Slot => slot(cx),
@@ -2077,7 +2080,7 @@ pub fn advanced(cx: &Ctx) -> Frame {
     let (t, f, l) = (cx.t, cx.f, cx.state.lang);
     let mut c = long_page(cx);
     let top = t.m.content_top;
-    let tools = widgets::list(&mut c, t, f, top, &[
+    let mut rows = vec![
         Row::new(l.pick(texts::page::FILES)).icon(BLUE, Icon::Folder),
         Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal),
         Row::new(l.pick(texts::page::RELABEL)).icon(PURPLE, Icon::Shield),
@@ -2085,8 +2088,8 @@ pub fn advanced(cx: &Ctx) -> Frame {
         Row::new(l.pick(texts::root::TITLE)).icon(RED, Icon::Shield).trail(root_value(cx).map_or(Trail::Arrow, Trail::Value)),
         Row::new(l.pick(texts::page::LOGS)).icon(ORANGE, Icon::Log),
         Row::new(l.pick(texts::page::UPDATE)).icon(GREEN, Icon::Layers).trail(Trail::Value(update_value(cx))),
-    ]);
-    let out = hits(&tools.rows, &[
+    ];
+    let mut opens = vec![
         Action::Open(Screen::Files),
         Action::Open(Screen::Terminal),
         Action::Open(Screen::Relabel),
@@ -2094,7 +2097,15 @@ pub fn advanced(cx: &Ctx) -> Frame {
         Action::Open(Screen::Root),
         Action::Open(Screen::Logs),
         Action::Open(Screen::Update),
-    ]);
+    ];
+    // A package is downloaded over the WLAN, on a phone whose WLAN the
+    // recovery brings up.
+    if cx.state.wlan.is_some() {
+        rows.push(Row::new(l.among("下载刷机包", "下載刷機包", "Download a package")).icon(GREEN, Icon::Install));
+        opens.push(Action::Open(Screen::Packages));
+    }
+    let tools = widgets::list(&mut c, t, f, top, &rows);
+    let out = hits(&tools.rows, &opens);
     Frame::new(t, fit(c, t, tools.bottom), out, l.pick(texts::page::ADVANCED), top)
 }
 
@@ -2915,6 +2926,113 @@ fn online(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
     widgets::notes(c, t, f, y + t.m.card_gap, l.pick(texts::common::NOTES), &points)
 }
 
+/// The package site's folders: a folder to look in, or a package to
+/// download into internal storage; a download under way, how far it has
+/// come and how it ended; and the package downloaded, to install.
+pub fn packages(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let top = t.m.content_top;
+    let mut out = Vec::new();
+    let mut y = widgets::section_first(&mut c, t, f, top, &s.pkg_path);
+    match &s.pkg_listing {
+        PkgListing::Loading => {
+            let list = widgets::list(&mut c, t, f, y, &[Row::new(l.among("正在读取…", "正在讀取…", "Reading…")).trail(Trail::None)]);
+            y = list.bottom;
+        }
+        PkgListing::Failed(why) => {
+            let list = widgets::list(&mut c, t, f, y, &[Row::new(l.among("重新读取", "重新讀取", "Read again"))]);
+            out.extend(hits(&list.rows, &[Action::PackageReload]));
+            y = widgets::footnote(&mut c, t, f, list.bottom, why);
+        }
+        PkgListing::Ready(entries) if entries.is_empty() => {
+            let list = widgets::list(&mut c, t, f, y, &[Row::new(l.among("此文件夹为空", "此資料夾為空", "This folder is empty")).trail(Trail::None)]);
+            y = list.bottom;
+        }
+        PkgListing::Ready(entries) => {
+            let sizes: Vec<String> = entries.iter().map(|e| fmt::file_size(e.size)).collect();
+            let mut rows = Vec::new();
+            let mut acts = Vec::new();
+            if s.pkg_path != alist::ROOT {
+                rows.push(Row::new(l.among("上级目录", "上級目錄", "Parent folder")).icon(BLUE, Icon::Folder).trail(Trail::Arrow));
+                acts.push(Action::PackageUp);
+            }
+            for (i, e) in entries.iter().enumerate() {
+                let row = if e.dir {
+                    Row::new(&e.name).icon(BLUE, Icon::Folder).trail(Trail::Arrow)
+                } else {
+                    Row::new(&e.name).icon(GREEN, Icon::Install).subtitle(&sizes[i])
+                };
+                rows.push(row);
+                acts.push(Action::PackageEntry(i));
+            }
+            let list = widgets::list(&mut c, t, f, y, &rows);
+            out.extend(hits(&list.rows, &acts));
+            y = list.bottom;
+        }
+        PkgListing::Idle => {
+            let row = Row::new(l.among("先连接 Wi-Fi", "先連接 Wi-Fi", "Join a network first")).subtitle(l.pick(texts::update::WLAN_FIRST));
+            let list = widgets::list(&mut c, t, f, y, &[row]);
+            out.extend(hits(&list.rows, &[Action::Open(Screen::Wlan)]));
+            y = list.bottom;
+        }
+    }
+    if let Some(job) = &s.pkg_job {
+        if job.outcome.is_none() {
+            let (heading, detail, share) = match job.progress {
+                None => (l.pick(texts::installing::GETTING_READY), String::new(), None),
+                Some(p) => downloaded(l, p, job.rate),
+            };
+            y = widgets::progress_card(&mut c, t, f, y + t.m.card_gap, heading, &detail, share);
+            let label = l.pick(if job.stopping { texts::update::PAUSING } else { texts::update::PAUSE });
+            let stop = widgets::list(&mut c, t, f, y + t.m.card_gap, &[Row::new(label).trail(Trail::None)]);
+            if !job.stopping {
+                out.extend(hits(&stop.rows, &[Action::StopPackageDownload]));
+            }
+            y = stop.bottom;
+        } else {
+            match &job.outcome {
+                Some(DownloadEnd::Failed(why)) => y = widgets::footnote(&mut c, t, f, y, &fmt::download_failure(l, why)),
+                Some(DownloadEnd::Stopped) => {
+                    y = widgets::footnote(&mut c, t, f, y, l.among("已暂停，在列表里再次点选该包可续传", "已暫停，在列表裡再次點選該包可續傳", "Paused; choose the package in the list again to carry on"))
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some((path, size)) = &s.pkg_saved {
+        let detail = format!("{path} · {}", fmt::file_size(*size));
+        let install = widgets::list(&mut c, t, f, y + t.m.card_gap, &[Row::new(l.pick(texts::page::INSTALL)).subtitle(&detail)]);
+        out.extend(hits(&install.rows, &[Action::InstallPackage]));
+        y = install.bottom;
+    }
+    let note = l.among(
+        "包来自 jn.milkc.us.kg 的 139 云盘，下载可断点续传；下载完点安装，与从内部存储选包刷入相同。",
+        "包來自 jn.milkc.us.kg 的 139 雲盤，下載可斷點續傳；下載完點安裝，與從內部儲存選包刷入相同。",
+        "Packages come from the 139 cloud drive at jn.milkc.us.kg; a download carries on from where it stopped, and installs as a package chosen in internal storage does.",
+    );
+    y = widgets::footnote(&mut c, t, f, y + t.m.card_gap, note);
+    Frame::new(t, fit(c, t, y), out, l.among("下载刷机包", "下載刷機包", "Download a package"), top)
+}
+
+/// The folder of internal storage a package chosen is downloaded into:
+/// its folders to look in, and the round button to take the one shown.
+pub fn package_folder(cx: &Ctx) -> Frame {
+    let (s, l) = (cx.state, cx.state.lang);
+    let mut frame = listing(
+        cx,
+        &s.pkg_folder,
+        place_name(l, Place::Storage),
+        None,
+        l.pick(texts::choose::NONE),
+        Action::PackageFolderEntry,
+        l.among("保存到", "儲存到", "Save to"),
+        0,
+    );
+    frame.button = Some((widgets::Glyph::Done, Action::PackageHere));
+    frame
+}
+
 /// What a progress card says of a download, and the share of it done:
 /// what an earlier download left being checked, or the rest coming at
 /// `rate` bytes a second.
@@ -3370,7 +3488,7 @@ fn listing(
 /// drawn as the row comes into view.
 pub fn row(screen: Screen, cx: &Ctx, i: usize, c: &mut Canvas) {
     match screen {
-        Screen::Files | Screen::Choose(_) | Screen::ChooseKo(_) | Screen::FileSearch => {
+        Screen::Files | Screen::Choose(_) | Screen::ChooseKo(_) | Screen::PackageFolder | Screen::FileSearch => {
             let folder = if screen == Screen::FileSearch { &cx.state.files } else { cx.state.folder(screen) };
             let entries = folder.entries.as_ref().expect("a folder listed draws its rows");
             files::row(c, cx.t, cx.f, cx.state.lang, &entries[i], folder.listed, cx.state.zone());
