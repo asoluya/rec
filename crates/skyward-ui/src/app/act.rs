@@ -723,15 +723,31 @@ impl App {
                 let Have::Whole(size) = self.state.have else { unreachable!("only a whole package is offered to install") };
                 return self.install_file(Place::Storage, format!("{DOWNLOADS}/{name}"), size, now);
             }
+            Action::PackageSource(i) => {
+                let Some(source) = sources::SOURCES.get(i) else { return Vec::new() };
+                self.state.pkg_source = Some(i);
+                self.state.pkg_path = source.landing.to_string();
+                self.refresh();
+                if !self.state.online() {
+                    // The folder is asked for as the page is come back
+                    // to with a network joined; until then the page
+                    // says to join one, as it does at its opening.
+                    self.state.pkg_listing = PkgListing::Idle;
+                    return Vec::new();
+                }
+                self.state.pkg_listing = PkgListing::Loading;
+                return vec![Effect::ListPackages { source: i, path: source.landing.to_string() }];
+            }
             Action::PackageEntry(i) => {
                 let PkgListing::Ready(entries) = &self.state.pkg_listing else { return Vec::new() };
                 let Some(entry) = entries.get(i).cloned() else { return Vec::new() };
                 if entry.dir {
-                    let path = alist::child(&self.state.pkg_path, &entry.name);
+                    let Some(at) = self.state.pkg_source else { return Vec::new() };
+                    let path = sources::child(at, &self.state.pkg_path, &entry.name);
                     self.state.pkg_path = path.clone();
                     self.state.pkg_listing = PkgListing::Loading;
                     self.refresh();
-                    return vec![Effect::ListPackages(path)];
+                    return vec![Effect::ListPackages { source: at, path }];
                 }
                 if self.state.downloading_package() {
                     self.say(l.among("正在下载一个包，请先停止它", "正在下載一個包，請先停止它", "A package is downloading; stop it first"), now);
@@ -758,10 +774,12 @@ impl App {
                     self.open(Screen::Wlan);
                     return self.arrive_at(Screen::Wlan);
                 }
-                if self.state.pkg_listing != PkgListing::Loading {
+                if self.state.pkg_listing != PkgListing::Loading
+                    && let Some(at) = self.state.pkg_source
+                {
                     self.state.pkg_listing = PkgListing::Loading;
                     self.refresh();
-                    return vec![Effect::ListPackages(self.state.pkg_path.clone())];
+                    return vec![Effect::ListPackages { source: at, path: self.state.pkg_path.clone() }];
                 }
             }
             Action::PackageFolderEntry(i) => {
@@ -787,8 +805,15 @@ impl App {
                 self.stack.pop();
                 self.settle_page();
                 self.refresh();
-                let path = alist::child(&self.state.pkg_path, &picked.name);
-                return vec![Effect::DownloadPackage { path, name: picked.name, size: picked.size, into }];
+                let at = self.state.pkg_source.expect("a package is chosen in a source");
+                return vec![Effect::DownloadPackage {
+                    source: at,
+                    dir: self.state.pkg_path.clone(),
+                    name: picked.name.clone(),
+                    size: picked.size,
+                    into,
+                    url: picked.url.clone(),
+                }];
             }
             Action::StopPackageDownload => {
                 let job = self.state.pkg_job.as_mut().expect("only a download under way is stopped");

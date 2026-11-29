@@ -5,9 +5,10 @@
 //! once one is turned down, the site is asked for the file again.
 
 use anyhow::Result;
-use skyward_net::alist::{self, Entry};
+use skyward_net::alist::Entry;
 use skyward_net::download::{self, Failure, NoRoom, Progress, Refused};
 use skyward_net::http::{self, Servers};
+use skyward_net::sources;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,12 +27,14 @@ const TRIES: u32 = 5;
 const BETWEEN: Duration = Duration::from_secs(3);
 
 pub enum Task {
-    /// List the folder at `path` of the package site.
-    List { path: String },
-    /// Download the file at `path` of the package site, `name` of `size`
-    /// bytes, to `dest`; `rel` is its path from the top of internal
-    /// storage, told with its end.
-    Download { path: String, name: String, size: u64, dest: PathBuf, rel: String },
+    /// List the folder at `path` of the source at `source`.
+    List { source: usize, path: String },
+    /// Download the file `name` of `size` bytes in the folder at
+    /// `dir` of the source at `source`, to `dest`; `rel` is its path
+    /// from the top of internal storage, told with its end. `url` is
+    /// the address the source's listing gave for the file, where it
+    /// gave one.
+    Download { source: usize, dir: String, name: String, size: u64, dest: PathBuf, rel: String, url: Option<String> },
 }
 
 pub enum Event {
@@ -69,12 +72,12 @@ impl Worker {
                 teller.tell(event);
             };
             match task {
-                Task::List { path } => {
-                    let answer = list(&servers, &path, &stopping, &using).map_err(|e| format!("{e:#}"));
+                Task::List { source, path } => {
+                    let answer = list(&servers, source, &path, &stopping, &using).map_err(|e| format!("{e:#}"));
                     tell(Event::Listed(answer));
                 }
-                Task::Download { path, name, size, dest, rel } => {
-                    let end = download(&servers, &path, &name, size, &dest, &stopping, &using, &tell);
+                Task::Download { source, dir, name, size, dest, rel, url } => {
+                    let end = download(&servers, source, &dir, &name, size, &dest, url, &stopping, &using, &tell);
                     let saved = match end {
                         End::Downloaded => Some(rel),
                         _ => None,
@@ -111,15 +114,15 @@ impl Worker {
 /// on a fresh connection after a pause, as a download rides out its
 /// own dropped connections. Only the last failure is told of, each one
 /// is left in the log as it happens.
-fn list(servers: &Servers, path: &str, stop: &AtomicBool, using: &Mutex<Option<ureq::Agent>>) -> Result<Vec<Entry>> {
+fn list(servers: &Servers, source: usize, path: &str, stop: &AtomicBool, using: &Mutex<Option<ureq::Agent>>) -> Result<Vec<Entry>> {
     let mut tried = 0;
     loop {
         let a = http::agent(servers.clone());
         *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
-        match alist::list(&a, alist::BASE, path) {
+        match sources::list(&a, source, path) {
             Ok(entries) => return Ok(entries),
             Err(e) => {
-                let _ = skyward_sys::kmsg(&format!("listing {path} on the package site: {e:#}"));
+                let _ = skyward_sys::kmsg(&format!("listing {path} on {}: {e:#}", sources::source(source).name));
                 tried += 1;
                 if tried >= TRIES || !wait(stop) {
                     return Err(e);
@@ -129,23 +132,27 @@ fn list(servers: &Servers, path: &str, stop: &AtomicBool, using: &Mutex<Option<u
     }
 }
 
-/// Download the file at `path` of the package site, `name` of `size`
-/// bytes, to `dest`, trying again while the connection fails and
-/// something more comes each time; a signed address turned down is asked
-/// for again, as one runs out within minutes of the site giving it.
+/// Download the file `name` of `size` bytes in the folder at `dir`
+/// of the source at `source`, to `dest`, trying again while the
+/// connection fails and something more comes each time; a signed
+/// address turned down is asked for again, as one runs out within
+/// minutes of the site giving it. The address the listing gave is
+/// the first one tried, where it gave one.
 #[allow(clippy::too_many_arguments)]
 fn download(
     servers: &Servers,
-    path: &str,
+    source: usize,
+    dir: &str,
     name: &str,
     size: u64,
     dest: &std::path::Path,
+    url: Option<String>,
     stop: &AtomicBool,
     using: &Mutex<Option<ureq::Agent>>,
     tell: &dyn Fn(Event),
 ) -> End {
     let mut failed = 0;
-    let mut url: Option<String> = None;
+    let mut url: Option<String> = url;
     let mut samples: Vec<(Instant, u64)> = Vec::new();
     let mut told = Instant::now() - PROGRESS_EVERY;
     loop {
@@ -156,13 +163,13 @@ fn download(
         *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
         let current = match &url {
             Some(url) => url.clone(),
-            None => match alist::locate(&a, alist::BASE, path) {
+            None => match sources::fresh_url(&a, source, dir, name) {
                 Ok(fresh) => {
                     url = Some(fresh.clone());
                     fresh
                 }
                 Err(e) => {
-                    let _ = skyward_sys::kmsg(&format!("asking the package site where {name} is: {e:#}"));
+                    let _ = skyward_sys::kmsg(&format!("asking {} where {name} is: {e:#}", sources::source(source).name));
                     failed += 1;
                     if failed >= TRIES {
                         return End::Failed(Failure::Other(format!("{e:#}")));

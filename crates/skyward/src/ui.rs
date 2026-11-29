@@ -2725,6 +2725,9 @@ impl Pages<'_> {
         let mut listed = false;
         for ev in told {
             let packages::Event::Listed(answer) = ev else { unreachable!("listing the site downloads nothing") };
+            if let Ok(entries) = &answer {
+                let _ = skyward_sys::kmsg(&format!("the source answered with {} entries", entries.len()));
+            }
             self.app.packages_listed(answer);
             listed = true;
         }
@@ -3333,22 +3336,23 @@ impl Pages<'_> {
                 self.skyward_updater = Some(updates::Worker::start(task, self.servers.clone())?);
             }
             Effect::StopSkywardUpdate => self.skyward_updater.as_ref().context("Skyward is not being updated")?.stop(),
-            Effect::ListPackages(path) => {
+            Effect::ListPackages { source, path } => {
                 // Asked again over an asking under way, the one under
                 // way is stopped and the new asking takes its place:
                 // a page asking twice must never end the loop.
                 if let Some(asking) = self.pkg_lister.take() {
                     asking.stop();
                 }
-                self.pkg_lister = Some(packages::Worker::start(packages::Task::List { path }, self.servers.clone())?);
+                skyward_sys::kmsg(&format!("asking {} for {path}", skyward_net::sources::source(source).name))?;
+                self.pkg_lister = Some(packages::Worker::start(packages::Task::List { source, path }, self.servers.clone())?);
             }
             Effect::ReadPkgFolder(folder) => list_pkg_folder(&mut self.app, folder)?,
-            Effect::DownloadPackage { path, name, size, into } => {
+            Effect::DownloadPackage { source, dir, name, size, into, url } => {
                 ensure!(self.pkg_loader.is_none(), "a package is being downloaded already");
-                skyward_sys::kmsg(&format!("downloading {name} from the package site into {into:?}"))?;
+                skyward_sys::kmsg(&format!("downloading {name} from {} into {into:?}", skyward_net::sources::source(source).name))?;
                 let dest = in_place(Place::Storage, &into).join(&name);
                 let rel = if into.is_empty() { name.clone() } else { format!("{into}/{name}") };
-                let task = packages::Task::Download { path, name, size, dest, rel };
+                let task = packages::Task::Download { source, dir, name, size, dest, rel, url };
                 self.pkg_loader = Some(packages::Worker::start(task, self.servers.clone())?);
             }
             Effect::StopPackageDownload => self.pkg_loader.as_ref().context("there is no package download to stop")?.stop(),

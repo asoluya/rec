@@ -16,7 +16,8 @@ pub const ROOT: &str = "/139YunCloud";
 /// How many entries a listing asks for at a time.
 const PER_PAGE: u64 = 100;
 
-/// One entry of a folder of the site.
+/// One entry of a folder of a source: the shape every source's
+/// listing is read into, whichever site stands behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
@@ -24,6 +25,11 @@ pub struct Entry {
     pub dir: bool,
     /// Bytes; nothing for a folder.
     pub size: u64,
+    /// The address the file is downloaded from, where the source
+    /// hands one out with its listing (NeoHyperOS does); a source
+    /// asked for a file's address as the download starts (the AList
+    /// site) leaves this empty.
+    pub url: Option<String>,
 }
 
 /// The folder under `path` that `name` is in.
@@ -83,7 +89,7 @@ pub fn listing(answer: &str) -> Result<(Vec<Entry>, u64)> {
         .content
         .unwrap_or_default()
         .into_iter()
-        .map(|raw| Entry { name: raw.name, dir: raw.is_dir, size: raw.size })
+        .map(|raw| Entry { name: raw.name, dir: raw.is_dir, size: raw.size, url: None })
         .collect();
     entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok((entries, listed.total))
@@ -164,8 +170,8 @@ mod tests {
         assert_eq!(
             entries,
             [
-                Entry { name: "K90PM 3.0.4.0[1DD08].zip".into(), dir: false, size: 8_172_367_834 },
-                Entry { name: "K90PM 4.0.8.0[0244C].zip".into(), dir: false, size: 8_610_674_627 },
+                Entry { name: "K90PM 3.0.4.0[1DD08].zip".into(), dir: false, size: 8_172_367_834, url: None },
+                Entry { name: "K90PM 4.0.8.0[0244C].zip".into(), dir: false, size: 8_610_674_627, url: None },
             ]
         );
         let (entries, _) = listing(DRIVE).unwrap();

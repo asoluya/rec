@@ -821,6 +821,19 @@ fn adopt_installed_version(props: &std::collections::HashMap<String, String>) ->
 /// kernel log and still end the process, which init then starts again.
 fn recovery() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    // A panic anywhere in the service — the UI loop, a worker thread —
+    // ends it at once, the workspace building panic = "abort", and
+    // what it panicked with goes to its stderr, which init throws
+    // away: the kernel log, the one record of a run the owner can
+    // send, would say nothing of why the service died. Tell it first,
+    // with a plain write that takes no lock the panic may have died
+    // holding.
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
+            let _ = writeln!(f, "<6>skyward: the recovery panicked: {info}");
+        }
+    }));
     let run = || -> Result<()> {
         // Open to the programs the recovery runs as other users, the
         // supplicant among them, whatever the umask.

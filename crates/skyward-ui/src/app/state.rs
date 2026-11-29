@@ -255,8 +255,13 @@ pub struct State {
     pub skyward_job: Option<SkywardJob>,
     /// How fast data went over the network joined in the last second.
     pub traffic: Traffic,
-    /// The folder of the package site the packages page shows, by its
-    /// path on the site, from [`alist::ROOT`] down.
+    /// The source the packages page is browsing, by its place in
+    /// [`sources::SOURCES`]; none while the page lists the sources
+    /// themselves for one to be chosen.
+    pub pkg_source: Option<usize>,
+    /// The folder of the source chosen the packages page shows, by
+    /// its path on that source's site, from the folder the source
+    /// opens at down.
     pub pkg_path: String,
     /// The entries of that folder, as the site last told of them.
     pub pkg_listing: PkgListing,
@@ -391,6 +396,7 @@ impl Default for State {
             skyward_check: SkywardCheck::Idle,
             skyward_job: None,
             traffic: Traffic::default(),
+            pkg_source: None,
             pkg_path: alist::ROOT.into(),
             pkg_listing: PkgListing::Idle,
             pkg_picked: None,

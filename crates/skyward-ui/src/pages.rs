@@ -20,7 +20,7 @@ use crate::icons::{self, Icon};
 use crate::widgets::{self, Caption, Detail, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
 use skyward_info::{DeviceInfo, VERSION};
 use skyward_install::{Outcome, Place as FlashPlace, Reflash, Refusal, Stage};
-use skyward_net::alist;
+use skyward_net::sources;
 use skyward_net::download::Progress;
 use skyward_net::supplicant::Security;
 use skyward_net::wlan::{Bands, Network, Power, Stage as Joining};
@@ -2101,7 +2101,7 @@ pub fn advanced(cx: &Ctx) -> Frame {
     // A package is downloaded over the WLAN, on a phone whose WLAN the
     // recovery brings up.
     if cx.state.wlan.is_some() {
-        rows.push(Row::new(l.among("下载刷机包", "下載刷機包", "Download a package")).icon(GREEN, Icon::Install));
+        rows.push(Row::new(l.among("官改包下载", "官改包下載", "Download a package")).icon(GREEN, Icon::Install));
         opens.push(Action::Open(Screen::Packages));
     }
     let tools = widgets::list(&mut c, t, f, top, &rows);
@@ -2934,27 +2934,39 @@ pub fn packages(cx: &Ctx) -> Frame {
     let mut c = long_page(cx);
     let top = t.m.content_top;
     let mut out = Vec::new();
-    let mut y = widgets::section_first(&mut c, t, f, top, &s.pkg_path);
-    match &s.pkg_listing {
-        PkgListing::Loading => {
+    let heading = match s.pkg_source {
+        None => l.among("来源", "來源", "Source").to_string(),
+        Some(at) if s.pkg_path.is_empty() => sources::source(at).name.to_string(),
+        Some(_) => s.pkg_path.clone(),
+    };
+    let mut y = widgets::section_first(&mut c, t, f, top, &heading);
+    match (s.pkg_source, &s.pkg_listing) {
+        (None, _) => {
+            let rows: Vec<Row<'_>> = sources::SOURCES.iter().map(|src| Row::new(src.name).trail(Trail::Arrow)).collect();
+            let acts: Vec<Action> = (0..sources::SOURCES.len()).map(Action::PackageSource).collect();
+            let list = widgets::list(&mut c, t, f, y, &rows);
+            out.extend(hits(&list.rows, &acts));
+            y = list.bottom;
+        }
+        (Some(_), PkgListing::Loading) => {
             let list = widgets::list(&mut c, t, f, y, &[Row::new(l.among("正在读取…", "正在讀取…", "Reading…")).trail(Trail::None)]);
             y = list.bottom;
         }
-        PkgListing::Failed(why) => {
+        (Some(_), PkgListing::Failed(why)) => {
             let list = widgets::list(&mut c, t, f, y, &[Row::new(l.among("重新读取", "重新讀取", "Read again"))]);
             out.extend(hits(&list.rows, &[Action::PackageReload]));
             let why = format!("{}: {why}", l.among("读取失败", "讀取失敗", "Reading failed"));
             y = widgets::footnote(&mut c, t, f, list.bottom, &why);
         }
-        PkgListing::Ready(entries) if entries.is_empty() => {
+        (Some(_), PkgListing::Ready(entries)) if entries.is_empty() => {
             let list = widgets::list(&mut c, t, f, y, &[Row::new(l.among("此文件夹为空", "此資料夾為空", "This folder is empty")).trail(Trail::None)]);
             y = list.bottom;
         }
-        PkgListing::Ready(entries) => {
+        (Some(_), PkgListing::Ready(entries)) => {
             let sizes: Vec<String> = entries.iter().map(|e| fmt::file_size(e.size)).collect();
             let mut rows = Vec::new();
             let mut acts = Vec::new();
-            if s.pkg_path != alist::ROOT {
+            if s.pkg_source.is_some_and(|at| sources::parent(at, &s.pkg_path).is_some()) {
                 rows.push(Row::new(l.among("上级目录", "上級目錄", "Parent folder")).icon(BLUE, Icon::Folder).trail(Trail::Arrow));
                 acts.push(Action::PackageUp);
             }
@@ -2971,7 +2983,7 @@ pub fn packages(cx: &Ctx) -> Frame {
             out.extend(hits(&list.rows, &acts));
             y = list.bottom;
         }
-        PkgListing::Idle => {
+        (Some(_), PkgListing::Idle) => {
             let row = Row::new(l.among("先连接 Wi-Fi", "先連接 Wi-Fi", "Join a network first")).subtitle(l.pick(texts::update::WLAN_FIRST));
             let list = widgets::list(&mut c, t, f, y, &[row]);
             out.extend(hits(&list.rows, &[Action::Open(Screen::Wlan)]));
@@ -3007,13 +3019,27 @@ pub fn packages(cx: &Ctx) -> Frame {
         out.extend(hits(&install.rows, &[Action::InstallPackage]));
         y = install.bottom;
     }
-    let note = l.among(
-        "包来自 jn.milkc.us.kg 的 139 云盘，下载可断点续传；下载完点安装，与从内部存储选包刷入相同。",
-        "包來自 jn.milkc.us.kg 的 139 雲盤，下載可斷點續傳；下載完點安裝，與從內部儲存選包刷入相同。",
-        "Packages come from the 139 cloud drive at jn.milkc.us.kg; a download carries on from where it stopped, and installs as a package chosen in internal storage does.",
-    );
+    let note = match s.pkg_source {
+        None => l.among(
+            "包来自所选来源，下载可断点续传；下载完点安装，与从内部存储选包刷入相同。",
+            "包來自所選來源，下載可斷點續傳；下載完點安裝，與從內部儲存選包刷入相同。",
+            "Packages come from the source chosen; a download carries on from where it stopped, and installs as a package chosen in internal storage does.",
+        ),
+        Some(at) => match sources::source(at).kind {
+            sources::Kind::AList => l.among(
+                "包来自 jn.milkc.us.kg 的 139 云盘，下载可断点续传；下载完点安装，与从内部存储选包刷入相同。",
+                "包來自 jn.milkc.us.kg 的 139 雲盤，下載可斷點續傳；下載完點安裝，與從內部儲存選包刷入相同。",
+                "Packages come from the 139 cloud drive at jn.milkc.us.kg; a download carries on from where it stopped, and installs as a package chosen in internal storage does.",
+            ),
+            sources::Kind::Neo => l.among(
+                "包来自 NeoHyperOS 站（nh.nekonemo.cn）的 stable 频道，只列本机型的包；下载可断点续传，下载完点安装，与从内部存储选包刷入相同。",
+                "包來自 NeoHyperOS 站（nh.nekonemo.cn）的 stable 頻道，只列本機型的包；下載可斷點續傳，下載完點安裝，與從內部儲存選包刷入相同。",
+                "Packages come from NeoHyperOS (nh.nekonemo.cn), its stable channel, this phone's builds alone; a download carries on from where it stopped, and installs as a package chosen in internal storage does.",
+            ),
+        },
+    };
     y = widgets::footnote(&mut c, t, f, y + t.m.card_gap, note);
-    Frame::new(t, fit(c, t, y), out, l.among("下载刷机包", "下載刷機包", "Download a package"), top)
+    Frame::new(t, fit(c, t, y), out, l.among("官改包下载", "官改包下載", "Download a package"), top)
 }
 
 /// The folder of internal storage a package chosen is downloaded into:

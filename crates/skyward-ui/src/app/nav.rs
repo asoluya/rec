@@ -176,11 +176,20 @@ impl App {
                     return vec![Effect::ReadKoPlace(place, up)];
                 }
             }
-            // Back from a folder of the package site climbs it first, as
-            // in a place; a download under way goes on without its page.
+            // Back from a folder of a source climbs it first, as in a
+            // place; at the folder the source opens at it goes back to
+            // the sources themselves, and past the top of the source's
+            // own paths it leaves the page, as at a place's top. A
+            // download under way goes on without its page.
             Screen::Packages => {
-                if self.state.pkg_path != alist::ROOT {
-                    return self.pkg_up();
+                if let Some(at) = self.state.pkg_source {
+                    if self.state.pkg_path == sources::source(at).landing {
+                        self.pkg_to_sources();
+                        return Vec::new();
+                    }
+                    if sources::parent(at, &self.state.pkg_path).is_some() {
+                        return self.pkg_up();
+                    }
                 }
             }
             Screen::PackageFolder => {
@@ -420,12 +429,15 @@ impl App {
                 self.state.skyward_check = SkywardCheck::Asking;
                 vec![Effect::CheckSkyward]
             }
-            // The packages page asks the site for the folder it shows as
-            // it opens, once a network is joined and nothing has been
-            // heard; a folder that could not be read is asked for again.
-            Screen::Packages if matches!(self.state.pkg_listing, PkgListing::Idle | PkgListing::Failed(_)) && self.state.online() => {
+            // The packages page asks the source chosen for the folder
+            // it shows as it opens, once a network is joined and
+            // nothing has been heard; a folder that could not be read
+            // is asked for again. Until a source is chosen the page
+            // lists the sources, and asks nothing.
+            Screen::Packages if self.state.pkg_source.is_some() && matches!(self.state.pkg_listing, PkgListing::Idle | PkgListing::Failed(_)) && self.state.online() => {
+                let at = self.state.pkg_source.expect("a source is chosen above");
                 self.state.pkg_listing = PkgListing::Loading;
-                vec![Effect::ListPackages(self.state.pkg_path.clone())]
+                vec![Effect::ListPackages { source: at, path: self.state.pkg_path.clone() }]
             }
             Screen::PackageFolder => vec![Effect::ReadPkgFolder(self.state.pkg_folder.path.clone())],
             Screen::Wlan if self.state.wlan.as_ref().is_some_and(|w| w.power == Power::On) => vec![Effect::ScanWlan],

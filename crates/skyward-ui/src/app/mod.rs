@@ -26,6 +26,7 @@ use crate::widgets::{self, Bar, Bolt, Cap, Layer, WlanMark};
 use skyward_info::DeviceInfo;
 use skyward_install::{Event, ImageKind, Outcome, Place as FlashPlace, Reflash, Refusal, Stage, Target as FlashTarget};
 use skyward_net::alist::{self, Entry as PkgEntry};
+use skyward_net::sources;
 use skyward_net::download::{Failure, Progress};
 use skyward_net::github::{Build, Newest};
 use skyward_net::release::{Release, Unanswered};
@@ -483,6 +484,9 @@ pub enum Action {
     UpdateSkyward,
     /// Stop downloading the build.
     StopSkywardUpdate,
+    /// Choose the source at this place in the list the packages page
+    /// opens with, by its place in [`sources::SOURCES`].
+    PackageSource(usize),
     /// Open the entry at this place in the package site's folder shown: a
     /// folder to look in, or a package to download.
     PackageEntry(usize),
@@ -763,18 +767,20 @@ pub enum Effect {
     /// [`App::skyward_ended`].
     UpdateSkyward(Build),
     StopSkywardUpdate,
-    /// List the folder at this path of the package site, telling what it
-    /// holds with [`App::packages_listed`].
-    ListPackages(String),
+    /// List the folder at `path` of the source at `source`, telling
+    /// what it holds with [`App::packages_listed`].
+    ListPackages { source: usize, path: String },
     /// List the folder at this path from the top of internal storage, to
     /// choose where a package is downloaded to, telling what it holds
     /// with [`App::set_pkg_folder`].
     ReadPkgFolder(String),
-    /// Download the package at `path` of the package site, `name` of
-    /// `size` bytes, into the folder `into` from the top of internal
-    /// storage, telling how it goes with [`App::package_progress`] and
-    /// [`App::package_ended`].
-    DownloadPackage { path: String, name: String, size: u64, into: String },
+    /// Download the package `name` of `size` bytes in the folder `dir`
+    /// of the source at `source`, into the folder `into` from the top
+    /// of internal storage, telling how it goes with
+    /// [`App::package_progress`] and [`App::package_ended`]. `url` is
+    /// the address the source's listing gave for the package, where
+    /// it gave one; the rest are asked for theirs as it starts.
+    DownloadPackage { source: usize, dir: String, name: String, size: u64, into: String, url: Option<String> },
     StopPackageDownload,
     /// Merge the update that waits in the slot the phone runs from,
     /// telling how it goes with [`App::set_update`].
@@ -1232,8 +1238,15 @@ fn row_wide(t: &Theme, r: Rect) -> bool {
 /// The whole pixels of the page's `canvas` a held row's `rect` covers:
 /// left, top, width and height.
 fn row_part(r: Rect, canvas: &Canvas) -> (u32, u32, u32, u32) {
-    let (x0, y0) = (r.x.floor().max(0.0) as u32, r.y.floor().max(0.0) as u32);
-    let (x1, y1) = (((r.x + r.w).ceil() as u32).min(canvas.w), ((r.y + r.h).ceil() as u32).min(canvas.h));
+    // The part is kept in what the canvas holds, in both directions:
+    // a row held down on a page the tap itself replaced — a folder's
+    // tap shows the reading page, far shorter — has its rect in the
+    // old page's coordinates, past the new page's end or past the
+    // rows of it drawn so far, and the part of it held there is
+    // empty, not an underflow or a crop of rows not held.
+    let (cols, held) = (canvas.cols(), canvas.held());
+    let (x0, y0) = ((r.x.floor().max(0.0) as u32).clamp(cols.start, cols.end), (r.y.floor().max(0.0) as u32).clamp(held.start, held.end));
+    let (x1, y1) = (((r.x + r.w).ceil() as u32).clamp(x0, cols.end), ((r.y + r.h).ceil() as u32).clamp(y0, held.end));
     (x0, y0, x1 - x0, y1 - y0)
 }
 
