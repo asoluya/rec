@@ -52,6 +52,8 @@ mod updates;
 #[cfg(any(target_os = "android", test))]
 mod waveform;
 #[cfg(target_os = "android")]
+mod wifi;
+#[cfg(target_os = "android")]
 mod wipe;
 #[cfg(target_os = "android")]
 mod wlan;

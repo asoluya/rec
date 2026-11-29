@@ -640,7 +640,7 @@ impl App {
             }
             Action::LeaveNetwork => {
                 let mut fx = self.back(now);
-                fx.push(Effect::LeaveWlan);
+                fx.push(Effect::ForgetWlan);
                 return fx;
             }
             Action::Rescan => return vec![Effect::ScanWlan],

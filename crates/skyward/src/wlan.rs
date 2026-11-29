@@ -3,12 +3,14 @@
 //! address asked for over DHCP and kept. The screen is told how things
 //! stand each time that changes.
 
+use crate::wifi;
 use anyhow::{bail, ensure, Context, Result};
 use skyward_config::{Firmware, Wlan as Config};
 use skyward_net::dhcp::{self, Kept, Lease};
 use skyward_net::http::Servers;
 use skyward_net::iface;
 use skyward_net::reach::{self, Reach};
+use skyward_net::saved::Saved;
 use skyward_net::supplicant::{self, Bss, Control, Event as Told, Security};
 use skyward_net::wlan::{self, Joined, Link, Next, Power, Stage, Traffic, Wlan};
 use skyward_sys::worker::{self, Teller};
@@ -67,7 +69,15 @@ pub enum Command {
     Off,
     Scan,
     Join { ssid: Vec<u8>, name: String, security: Security, password: String },
+    /// Join the network kept from before again, as the recovery starts:
+    /// how that goes is the kernel log's to tell, not the page's, and
+    /// nothing waits on it.
+    Restore(Saved),
     Leave,
+    /// Leave the network joined, and forget the one kept where it is the
+    /// one left: leaving and forgetting are apart, as a network left is
+    /// joined again at the next start and one forgotten is not.
+    Forget,
 }
 
 /// What comes to the thread: a command, how asking for an address went,
@@ -109,7 +119,7 @@ impl Worker {
         let (inbox, asked) = worker::telling().context("make the WLAN thread's inbox")?;
         let back = inbox.clone();
         let worker = worker::Worker::start("wlan", move |tell| {
-            let mut s = Station { cfg, modules, libraries, servers, state: Wlan::default(), running: None, back, tell };
+            let mut s = Station { cfg, modules, libraries, servers, state: Wlan::default(), running: None, pending: None, back, tell };
             s.run(&asked);
         })?;
         Ok(Worker { inbox, worker })
@@ -210,6 +220,10 @@ struct Station {
     servers: Servers,
     state: Wlan,
     running: Option<Running>,
+    /// The network being joined, kept once it gives an address; a new
+    /// join takes the place of the last, and leaving or forgetting the
+    /// network lets it go.
+    pending: Option<Saved>,
     /// What a thread asking for an address, or looking how far the
     /// network reaches, answers to: the thread's own inbox.
     back: Teller<Inbox>,
@@ -267,16 +281,10 @@ impl Station {
                     }
                 }
             }
-            Command::Join { ssid, name, security, password } => {
-                self.unaddress();
-                let mut joined = Joined { ssid, name, security, stage: Stage::Joining };
-                if let Err(e) = self.join(&joined, &password) {
-                    let _ = skyward_sys::kmsg(&format!("joining {} failed: {e:#}", joined.name));
-                    joined.stage = Stage::Failed;
-                }
-                self.state.joined = Some(joined);
-            }
+            Command::Join { ssid, name, security, password } => self.join_chosen(ssid, name, security, password, false),
+            Command::Restore(saved) => self.join_chosen(saved.ssid, saved.name, saved.security, saved.password, true),
             Command::Leave => {
+                self.pending = None;
                 self.unaddress();
                 if let Some(r) = &self.running
                     && let Err(e) = r.control.order("REMOVE_NETWORK all")
@@ -285,7 +293,48 @@ impl Station {
                 }
                 self.state.joined = None;
             }
+            Command::Forget => {
+                self.pending = None;
+                let left = self.state.joined.as_ref().map(|j| j.ssid.clone());
+                self.unaddress();
+                if let Some(r) = &self.running
+                    && let Err(e) = r.control.order("REMOVE_NETWORK all")
+                {
+                    self.lost(e);
+                }
+                self.state.joined = None;
+                // The network kept is forgotten only where it is the one
+                // left: forgetting one network keeps another's keeping.
+                if let Some(saved) = wifi::read()
+                    && left.as_ref() == Some(&saved.ssid)
+                    && let Err(e) = wifi::forget()
+                {
+                    let _ = skyward_sys::kmsg(&format!("the network kept was not forgotten: {e:#}"));
+                }
+            }
         }
+    }
+
+    /// Join a network chosen, by the page or by the network kept from
+    /// before (`auto`). One that gives an address is kept, in
+    /// [`Station::addressed`]. A chosen one the supplicant turns down at
+    /// once shows as failed; a kept one is let go quietly, the pages
+    /// opening all the same, and the kernel log told why.
+    fn join_chosen(&mut self, ssid: Vec<u8>, name: String, security: Security, password: String, auto: bool) {
+        self.unaddress();
+        let hidden = self.running.as_ref().is_some_and(|r| !r.found.iter().any(|b| b.ssid == ssid));
+        let mut joined = Joined { ssid: ssid.clone(), name: name.clone(), security, stage: Stage::Joining };
+        self.pending = Some(Saved { ssid, name, security, password: password.clone(), hidden });
+        if let Err(e) = self.join(&joined, &password) {
+            let _ = skyward_sys::kmsg(&format!("joining {} failed: {e:#}", joined.name));
+            self.pending = None;
+            if auto {
+                self.state.joined = None;
+                return;
+            }
+            joined.stage = Stage::Failed;
+        }
+        self.state.joined = Some(joined);
     }
 
     fn on(&mut self) {
@@ -343,6 +392,7 @@ impl Station {
     }
 
     fn off(&mut self) {
+        self.pending = None;
         self.unaddress();
         let driving = self.running.is_some() || Path::new("/sys/class/net").join(&self.cfg.interface).exists();
         if let Some(mut r) = self.running.take() {
@@ -509,6 +559,14 @@ impl Station {
         r.lease = Some(Held { lease, at: Instant::now(), phase: 0 });
         if let Some(j) = &mut self.state.joined {
             j.stage = Stage::Connected(link);
+        }
+        // A network that gave an address is kept, to be joined again at
+        // the next start; one kept is not written again each time its
+        // lease is kept. The network joined goes on either way.
+        if let Some(saved) = self.pending.take()
+            && let Err(e) = wifi::write(&saved)
+        {
+            let _ = skyward_sys::kmsg(&format!("the network joined was not kept: {e:#}"));
         }
         if let Some(dns) = look {
             self.probe(dns);

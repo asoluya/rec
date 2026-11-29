@@ -719,6 +719,9 @@ pub enum Effect {
     ScanWlan,
     JoinWlan { ssid: Vec<u8>, name: String, security: Security, password: Secret },
     LeaveWlan,
+    /// Leave the network joined, and forget the one kept from before
+    /// where it is that one, so that no start joins it again.
+    ForgetWlan,
     /// Ask the update server for the newest system, telling what it
     /// answered with [`App::update_checked`].
     CheckUpdate,

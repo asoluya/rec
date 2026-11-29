@@ -1649,6 +1649,18 @@ impl<'a> Pages<'a> {
                 None
             });
             self.wlan = Some(wlan::Worker::start(w.clone(), modules, libraries, self.servers.clone())?);
+            // A network kept from before is joined again as the recovery
+            // starts, without the WLAN page being opened: the thread is
+            // told to turn on and then to join it, each in its turn, and
+            // how joining goes is the thread's to tell, as it is from the
+            // page. One out of reach is looked for and no more; nothing
+            // here waits on it.
+            if let Some(saved) = crate::wifi::read()
+                && let Some(worker) = &self.wlan
+            {
+                worker.send(wlan::Command::On);
+                worker.send(wlan::Command::Restore(saved));
+            }
         }
         self.scanned_at = Instant::now();
         self.app.state.update_server = cfg.update.is_some();
@@ -3240,6 +3252,7 @@ impl Pages<'_> {
                 wlan_worker(&self.wlan)?.send(wlan::Command::Join { ssid, name, security, password: password.0 })
             }
             Effect::LeaveWlan => wlan_worker(&self.wlan)?.send(wlan::Command::Leave),
+            Effect::ForgetWlan => wlan_worker(&self.wlan)?.send(wlan::Command::Forget),
             Effect::CheckUpdate => self.check_update()?,
             Effect::Download(release) => self.download(release, now)?,
             Effect::StopDownload => self.downloader.as_ref().context("there is no download to stop")?.stop(),
