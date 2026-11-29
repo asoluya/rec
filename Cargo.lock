@@ -2465,6 +2465,8 @@ dependencies = [
  "hex",
  "libc",
  "procfs",
+ "serde_json",
+ "sha2 0.10.9",
  "skyward-backup",
  "skyward-binder",
  "skyward-block",
@@ -2479,6 +2481,7 @@ dependencies = [
  "skyward-net",
  "skyward-omapi",
  "skyward-programs",
+ "skyward-root",
  "skyward-sys",
  "skyward-systems",
  "skyward-ui",
@@ -2728,6 +2731,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "skyward-root"
+version = "0.5.1"
+
+[[package]]
 name = "skyward-sys"
 version = "0.5.1"
 dependencies = [
@@ -2790,7 +2797,6 @@ dependencies = [
  "serde_json",
  "skyward-info",
  "skyward-install",
- "skyward-modules",
  "skyward-net",
  "skyward-systems",
  "skyward-vab",
