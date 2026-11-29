@@ -23,7 +23,12 @@ fi
 print "fetching $repo release $tag"
 release_file=$(mktemp)
 trap 'rm -f "$release_file"' EXIT
-curl "${api_opts[@]}" -o "$release_file" "https://api.github.com/repos/$repo/releases/$tag"
+if [[ "$tag" == "latest" ]]; then
+  api="https://api.github.com/repos/$repo/releases/latest"
+else
+  api="https://api.github.com/repos/$repo/releases/tags/$tag"
+fi
+curl "${api_opts[@]}" -o "$release_file" "$api"
 version=$(node -e 'const fs=require("fs"); console.log(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).tag_name)' "$release_file")
 asset=$(node -e 'const fs=require("fs"); const j=JSON.parse(fs.readFileSync(process.argv[1], "utf8")); const a=(j.assets||[]).find(a=>/^Magisk-v.*\.apk$/.test(a.name)); if(a) console.log(a.name)' "$release_file")
 [[ -n "$asset" ]] || { print -u2 "the release names no Magisk APK"; exit 1; }

@@ -12,7 +12,11 @@ cd "$(dirname "$0")/.."
 
 repo=${SKYWARD_KSU_REPO:-tiann/KernelSU}
 tag=${SKYWARD_KSU_TAG:-latest}
-api="https://api.github.com/repos/$repo/releases/$tag"
+if [[ "$tag" == "latest" ]]; then
+  api="https://api.github.com/repos/$repo/releases/latest"
+else
+  api="https://api.github.com/repos/$repo/releases/tags/$tag"
+fi
 dest=crates/skyward-root/assets/kernelsu
 curl_opts=(-fsSL --retry 3 --retry-delay 2)
 api_opts=(-fsSL --retry 3 --retry-delay 2 --noproxy '*')
