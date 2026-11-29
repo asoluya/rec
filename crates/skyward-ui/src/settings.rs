@@ -346,7 +346,7 @@ mod tests {
             vibration: 0.4,
             file_transfer: false,
             file_serve: false,
-            auto_root: String::new(),
+            auto_root: AutoRoot::KernelSu,
             kernel_su_online: false,
             merge_after: false,
             check_signature: true,

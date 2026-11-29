@@ -1,8 +1,8 @@
 use crate::app::{
-    Action, BackupAt, BackupEnd, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
-    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keys, Pick, Place, Region, Rows,
+    Action, AutoRoot, BackupAt, BackupEnd, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
+    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, KernelSuEnd, Keys, Pick, Place, Region, Rows,
     Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Wipe,
-    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, root_changes, starting,
+    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SORT_KEYS, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
 };
 use crate::canvas::Canvas;
 use crate::color::Rgba;
@@ -403,7 +403,6 @@ fn modules_value(cx: &Ctx) -> Option<String> {
 
 /// What the home page says beside its entry to the systems: the one that
 /// starts, where a second system is installed, once they are read.
-
 fn systems_value(cx: &Ctx) -> Option<String> {
     let l = cx.state.lang;
     match &cx.state.systems {
@@ -2505,7 +2504,6 @@ pub fn module_info(cx: &Ctx) -> Frame {
 
 /// What flashing and decrypting have said, this phone's own details, and
 /// the output as a terminal shows it: plain lines on a card.
-
 pub fn relabel(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let mut c = page(cx);
@@ -3315,7 +3313,6 @@ pub fn choose_ko(cx: &Ctx, place: Place) -> Frame {
 /// view and touched for `action`. In place of the list, `absent` says why
 /// nothing of the folder can be shown, and `empty` that it holds nothing.
 #[allow(clippy::too_many_arguments)]
-
 pub fn choose(cx: &Ctx, place: Place) -> Frame {
     let (s, l) = (cx.state, cx.state.lang);
     let unreadable;
@@ -3703,6 +3700,8 @@ pub fn time_zones(cx: &Ctx, region: Region) -> Frame {
     let list = widgets::list(&mut c, t, f, top, &rows);
     let picks: Vec<Action> = zones.iter().map(|&at| Action::TimeZone(at)).collect();
     Frame::new(t, fit(c, t, list.bottom), hits(&list.rows, &picks), l.pick(region.name()), top)
+}
+
 /// The file manager's search page: a field at the top, the folder's matching
 /// entries below it, and the keys at the foot.
 pub fn file_search(cx: &Ctx) -> Frame {
