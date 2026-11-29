@@ -70,12 +70,7 @@ impl Worker {
             };
             match task {
                 Task::List { path } => {
-                    let a = http::agent(servers.clone());
-                    *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
-                    let answer = alist::list(&a, alist::BASE, &path).map_err(|e| format!("{e:#}"));
-                    if let Err(why) = &answer {
-                        let _ = skyward_sys::kmsg(&format!("listing {path} on the package site: {why}"));
-                    }
+                    let answer = list(&servers, &path, &stopping, &using).map_err(|e| format!("{e:#}"));
                     tell(Event::Listed(answer));
                 }
                 Task::Download { path, name, size, dest, rel } => {
@@ -106,6 +101,30 @@ impl Worker {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(a) = self.agent.lock().expect("the agent is not held by a thread that panicked").take() {
             a.shutdown();
+        }
+    }
+}
+
+/// List the folder at `path` of the package site, trying again while
+/// the asking fails: a connection the site's edge drops before a word
+/// of its answer — met as an end of file in the asking — is ridden out
+/// on a fresh connection after a pause, as a download rides out its
+/// own dropped connections. Only the last failure is told of, each one
+/// is left in the log as it happens.
+fn list(servers: &Servers, path: &str, stop: &AtomicBool, using: &Mutex<Option<ureq::Agent>>) -> Result<Vec<Entry>> {
+    let mut tried = 0;
+    loop {
+        let a = http::agent(servers.clone());
+        *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
+        match alist::list(&a, alist::BASE, path) {
+            Ok(entries) => return Ok(entries),
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("listing {path} on the package site: {e:#}"));
+                tried += 1;
+                if tried >= TRIES || !wait(stop) {
+                    return Err(e);
+                }
+            }
         }
     }
 }

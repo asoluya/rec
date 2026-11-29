@@ -2943,7 +2943,8 @@ pub fn packages(cx: &Ctx) -> Frame {
         PkgListing::Failed(why) => {
             let list = widgets::list(&mut c, t, f, y, &[Row::new(l.among("重新读取", "重新讀取", "Read again"))]);
             out.extend(hits(&list.rows, &[Action::PackageReload]));
-            y = widgets::footnote(&mut c, t, f, list.bottom, why);
+            let why = format!("{}: {why}", l.among("读取失败", "讀取失敗", "Reading failed"));
+            y = widgets::footnote(&mut c, t, f, list.bottom, &why);
         }
         PkgListing::Ready(entries) if entries.is_empty() => {
             let list = widgets::list(&mut c, t, f, y, &[Row::new(l.among("此文件夹为空", "此資料夾為空", "This folder is empty")).trail(Trail::None)]);

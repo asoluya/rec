@@ -97,11 +97,17 @@ pub fn raw_url(answer: &str) -> Result<String> {
     Ok(got.raw_url)
 }
 
-/// Ask the site at `url` with `body` as JSON, and read its answer.
+/// Ask the site at `url` with `body` as JSON, and read its answer. Each
+/// ask takes a connection of its own, never one the agent is holding
+/// over: a held connection the site's edge has since closed is answered
+/// with silence — the asking meets an end of file before a word of the
+/// answer — where a fresh one is answered at once.
 fn ask(agent: &ureq::Agent, url: &str, body: serde_json::Value) -> Result<String> {
     let mut response = agent
         .post(url)
         .header("Content-Type", "application/json")
+        .header("Connection", "close")
+
         .send(body.to_string())
         .with_context(|| format!("ask {url}"))?;
     let status = response.status();
@@ -251,5 +257,78 @@ mod tests {
         assert_eq!(asked.len(), 2, "two pages for three entries");
         assert!(asked[0].contains(r#""page":1"#) && asked[0].contains(r#""path":"/139YunCloud""#), "{}", asked[0]);
         assert!(asked[1].contains(r#""page":2"#));
+        assert!(
+            asked.iter().all(|a| a.to_lowercase().contains("connection: close")),
+            "each ask takes a connection of its own: {asked:?}"
+        );
+    }
+
+    /// A server that answers one ask per connection and drops the
+    /// connection as it answers: a second ask arriving on a connection
+    /// already used is met with silence, as the site's edge meets one.
+    /// It gives the asks it was made and how many came on a connection
+    /// already used.
+    fn one_ask_per_connection() -> (String, std::thread::JoinHandle<(Vec<String>, usize)>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let held = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            let mut reused = 0;
+            for page in 1..=2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let mut body_at = None;
+                while body_at.is_none() || request.len() < body_at.unwrap() {
+                    let n = s.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..n]);
+                    if body_at.is_none()
+                        && let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let head = String::from_utf8_lossy(&request[..at]).into_owned();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|line| line.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                            .unwrap_or(0);
+                        body_at = Some(at + 4 + len);
+                    }
+                }
+                asked.push(String::from_utf8(request).unwrap());
+                let entries: Vec<String> = (0..2)
+                    .filter_map(|k| {
+                        let i = (page - 1) * 2 + k;
+                        (i < 3).then(|| format!(r#"{{"name":"f{i}.zip","size":{},"is_dir":false}}"#, i + 1))
+                    })
+                    .collect();
+                let answer = format!(r#"{{"code":200,"message":"success","data":{{"content":[{}],"total":3}}}}"#, entries.join(","));
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", answer.len(), answer).unwrap();
+                // A second ask on this connection is a reuse: it is met
+                // with silence, and counted.
+                s.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
+                let mut extra = [0u8; 64];
+                if let Ok(n) = s.read(&mut extra)
+                    && n > 0
+                {
+                    reused += 1;
+                }
+            }
+            (asked, reused)
+        });
+        (url, held)
+    }
+
+    #[test]
+    fn a_listing_never_asks_twice_on_one_connection() {
+        let agent = crate::http::agent(Default::default());
+        let (base, held) = one_ask_per_connection();
+        let entries = list(&agent, &base, "/139YunCloud").unwrap();
+        assert_eq!(entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["f0.zip", "f1.zip", "f2.zip"]);
+        let (asked, reused) = held.join().unwrap();
+        assert_eq!(asked.len(), 2, "two pages for three entries");
+        assert_eq!(reused, 0, "no ask rode a connection already used");
     }
 }

@@ -71,8 +71,14 @@ impl App {
     }
 
     /// Go up a folder of the package site, asking for the one over the
-    /// one shown; nothing at the top the page opens at.
+    /// one shown; nothing at the top the page opens at, and nothing
+    /// while the folder shown is still being read — asking for its
+    /// parent then would set a second asking over the one under way,
+    /// which the runtime cannot hold beside it.
     pub(super) fn pkg_up(&mut self) -> Vec<Effect> {
+        if self.state.pkg_listing == PkgListing::Loading {
+            return Vec::new();
+        }
         let Some(up) = alist::parent(&self.state.pkg_path) else { return Vec::new() };
         self.state.pkg_path = up.clone();
         self.state.pkg_listing = PkgListing::Loading;
@@ -157,6 +163,25 @@ mod tests {
         let fx = tap_at(&mut app, &f, &i, Action::InstallPackage, 4000);
         assert_eq!(fx, vec![Effect::InstallFile(Place::Storage, "Download/K90PM 4.0.8.0[0244C].zip".into())]);
         assert_eq!(app.screen(), Screen::Installing);
+    }
+
+    #[test]
+    fn back_while_a_folder_is_being_read_asks_nothing_more() {
+        let (f, i) = (fonts(), info());
+        let mut app = browsing(&f, &i);
+        // Into a folder whose answer has not come yet: back is a page
+        // key here, and it must not set a second asking over the one
+        // under way — the runtime holds only one.
+        assert_eq!(tap(&mut app, &f, &i, Action::PackageEntry(0)), vec![Effect::ListPackages("/139YunCloud/→[包]新机型".into())]);
+        assert_eq!(app.state.pkg_listing, PkgListing::Loading);
+        assert!(app.key(Key::Back, 0).is_empty(), "no second asking while one is under way");
+        assert_eq!(app.screen(), Screen::Packages);
+        assert_eq!(app.state.pkg_path, "/139YunCloud/→[包]新机型");
+        assert_eq!(app.state.pkg_listing, PkgListing::Loading);
+        // Once the answer is in, back climbs as it ever did.
+        app.packages_listed(Ok(vec![dir("K90PM")]));
+        assert_eq!(app.key(Key::Back, 0), vec![Effect::ListPackages(alist::ROOT.into())]);
+        assert_eq!(app.state.pkg_path, alist::ROOT);
     }
 
     #[test]

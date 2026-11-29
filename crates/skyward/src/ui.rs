@@ -3334,7 +3334,12 @@ impl Pages<'_> {
             }
             Effect::StopSkywardUpdate => self.skyward_updater.as_ref().context("Skyward is not being updated")?.stop(),
             Effect::ListPackages(path) => {
-                ensure!(self.pkg_lister.is_none(), "the package site is being asked already");
+                // Asked again over an asking under way, the one under
+                // way is stopped and the new asking takes its place:
+                // a page asking twice must never end the loop.
+                if let Some(asking) = self.pkg_lister.take() {
+                    asking.stop();
+                }
                 self.pkg_lister = Some(packages::Worker::start(packages::Task::List { path }, self.servers.clone())?);
             }
             Effect::ReadPkgFolder(folder) => list_pkg_folder(&mut self.app, folder)?,
