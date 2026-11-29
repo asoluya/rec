@@ -1,5 +1,5 @@
 use crate::app::{
-    BackupRefusal, Data, EraseStop, FileKind, FileRow, ItemEnd, MountFailure, Part, PartKind, PartStop, Place, Source, TermEnd, BACKUP_PARTS,
+    BackupRefusal, Data, EraseStop, FileKind, FileRow, ItemEnd, MountFailure, Part, PartKind, PartStop, Place, SortKey, Source, TermEnd, BACKUP_PARTS,
     TIME_ZONES,
 };
 use crate::lang::{Lang, Text};
@@ -1166,6 +1166,18 @@ pub fn screenshot_name(unix_ms: i64, zone: &TimeZone) -> String {
 
 /// What the terminal is told while a command it runs holds it.
 pub const TERMINAL_BUSY: Text = texts::terminal::BUSY;
+
+
+/// What the file sort page calls the order `key` puts the files in.
+pub fn sort_name(l: Lang, key: SortKey) -> &'static str {
+    match key {
+        SortKey::AsListed => l.pick(texts::local::SORT_AS_LISTED),
+        SortKey::Name => l.pick(texts::local::SORT_NAME),
+        SortKey::Size => l.pick(texts::local::SORT_SIZE),
+        SortKey::Modified => l.pick(texts::local::SORT_MODIFIED),
+        SortKey::Kind => l.pick(texts::local::SORT_KIND),
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -14,6 +14,8 @@ mod decrypt;
 #[cfg(target_os = "android")]
 mod filework;
 #[cfg(target_os = "android")]
+mod fileserve;
+#[cfg(target_os = "android")]
 mod haptics;
 #[cfg(target_os = "android")]
 mod input;
@@ -21,6 +23,8 @@ mod input;
 mod keys;
 #[cfg(target_os = "android")]
 mod merge;
+#[cfg(any(target_os = "android", test))]
+mod modules;
 #[cfg(target_os = "android")]
 mod partwork;
 #[cfg(target_os = "android")]
@@ -31,6 +35,8 @@ mod readings;
 mod relabel;
 #[cfg(target_os = "android")]
 mod remember;
+#[cfg(target_os = "android")]
+mod root;
 #[cfg(target_os = "android")]
 mod secure;
 #[cfg(target_os = "android")]

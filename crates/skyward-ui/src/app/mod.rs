@@ -16,16 +16,15 @@ use crate::glow::{self, GlowClock};
 use crate::lang::{same, Lang, Text};
 use crate::motion::{self, Spring};
 use crate::pages::{self, Band, Ctx};
-use crate::sprite::{Blurs, Sprite};
 use crate::search;
 use crate::settings::Settings;
+use crate::sprite::{Blurs, Sprite};
 use crate::term::{self, Term, TermKey};
 use crate::texts;
 use crate::theme::Theme;
 use crate::widgets::{self, Bar, Bolt, Cap, Layer, WlanMark};
 use skyward_info::DeviceInfo;
 use skyward_install::{Event, ImageKind, Outcome, Place as FlashPlace, Reflash, Refusal, Stage, Target as FlashTarget};
-use skyward_modules::root::{Change as RootChange, Module as RootModule};
 use skyward_net::download::{Failure, Progress};
 use skyward_net::github::{Build, Newest};
 use skyward_net::release::{Release, Unanswered};
@@ -51,7 +50,9 @@ mod power;
 mod prefs;
 mod reboot;
 mod relabel;
-mod root_modules;
+mod kernel_su;
+mod magisk;
+mod modules;
 mod scroll;
 mod skyward;
 mod state;
@@ -74,7 +75,9 @@ pub use mount::*;
 pub use prefs::*;
 pub use reboot::*;
 pub use relabel::*;
-pub(crate) use root_modules::root_changes;
+pub use kernel_su::*;
+pub use magisk::*;
+pub use modules::*;
 pub use skyward::*;
 pub use state::*;
 pub use systems::*;
@@ -97,6 +100,8 @@ pub enum Screen {
     /// A place's folders and the files in them that can be installed, to
     /// choose one.
     Choose(Place),
+    /// A place's files, to choose a `kernelsu.ko` from.
+    ChooseKo(Place),
     /// Installing a package, which the computer sends with `adb sideload`
     /// or which is a file chosen in a place, and how it went.
     Installing,
@@ -107,6 +112,10 @@ pub enum Screen {
     /// Finding a feature or partition by name, typed on the screen's own
     /// keyboard.
     Search,
+    /// Finding a file in the folder the file manager shows.
+    FileSearch,
+    /// How the file manager orders the entries of a folder.
+    FileSort,
     Backup,
     /// The backups found, to restore one.
     Restore,
@@ -116,8 +125,27 @@ pub enum Screen {
     BackupJob,
     /// Tools for the experienced: files, a terminal, the logs.
     Advanced,
-    RootModules,
-    RootModule,
+    /// The vbmeta flags of the slot: dm-verity and the bootloader's
+    /// verification.
+    Avb,
+    /// Root's own page: what is installed, the modules, and patching the
+    /// new slot after an install.
+    Root,
+    /// KernelSU's payloads, the KMI to write, and writing it into the
+    /// current slot's boot image.
+    KernelSu,
+    /// The KMI the KernelSU page writes.
+    KernelSuKmi,
+    /// The kernel module KernelSU writes: the one its KMI names, or a
+    /// `kernelsu.ko` chosen here.
+    KernelSuModule,
+    /// Magisk's boot patcher, and writing it into the current slot's boot
+    /// image.
+    Magisk,
+    /// The modules the phone's own system loads.
+    Modules,
+    /// One module, with the switch and the uninstall mark.
+    ModuleInfo,
     Files,
     /// One file, and what can be done with it.
     FileInfo,
@@ -180,6 +208,8 @@ pub enum Screen {
     /// A new name for the entry the file page shows, typed on the screen's
     /// keyboard.
     Rename,
+    /// The paths the file manager can start from.
+    Places,
     /// The folder an entry is copied or moved to already holds that name;
     /// what to do is the user's to choose.
     Clash,
@@ -206,7 +236,12 @@ pub enum Confirm {
     Restore,
     /// Start next from the slot chosen on the slot page.
     Slot,
-    RootModule,
+    /// Write the vbmeta flags the AVB page shows.
+    Avb,
+    /// Write the KMI the KernelSU page chose into the current slot.
+    KernelSu,
+    /// Write Magisk into the current slot.
+    Magisk,
     /// Erase all user data, as the system offered when it could not start.
     FactoryReset,
     /// Delete the entry the file page shows.
@@ -242,8 +277,6 @@ pub enum Confirm {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Open(Screen),
-    OpenRootModule(usize),
-    ChooseRootChange(RootChange),
     /// Leave the decrypt page for the page it was opened from; the page
     /// the recovery started on, for the home page without keeping it
     /// behind.
@@ -251,6 +284,9 @@ pub enum Action {
     /// Try opening the data partition again, after it did not open.
     OpenData,
     Back,
+    /// A part of a dialog that answers nothing: it keeps a touch from
+    /// reaching the page under the dialog.
+    Nothing,
     Theme { dark: bool },
     Toggle(Switch),
     RebootTarget(usize),
@@ -282,6 +318,11 @@ pub enum Action {
     ScreenOff(usize),
     /// Keep the time zone at this place in [`TIME_ZONES`].
     TimeZone(usize),
+    /// Order the file manager's files this way, by its place in
+    /// [`SORT_KEYS`].
+    SortKey(usize),
+    /// Put the files in descending order, or ascending.
+    SortOrder(bool),
     /// Speak this language.
     Language(Lang),
     /// Tick or untick a part of the backup, by its place in
@@ -316,9 +357,26 @@ pub enum Action {
     ClearSearch,
     /// Leave the search, by the round button beside its field.
     CloseSearch,
+    /// Open the file manager's search field and its keys.
+    FilesSearch,
+    /// Put the file manager's keys away, leaving what is typed.
+    CloseFilesSearch,
+    /// Empty the file manager's search field.
+    ClearFilesSearch,
+    /// Make a folder in the folder the file manager shows.
+    NewFolder,
+    /// Make the folder the file manager's dialog names.
+    NewFolderConfirm,
+    /// Put the dialog's cursor at this byte of the name.
+    MoveCaret(usize),
+    /// Show the file manager at one of the places it can start from.
+    OpenPlace(usize),
     /// Open the file manager's entry at this place in the folder: a folder
     /// to look in, a text file to edit, or what can be done with any other.
     OpenEntry(usize),
+    /// Choose the entry at this place in a place's files as the
+    /// `kernelsu.ko` to write.
+    ChooseKoEntry(usize),
     /// Open the terminal in the folder the file manager shows.
     TerminalHere,
     /// Open the entry at this place in a place's folder: a folder to look
@@ -340,6 +398,8 @@ pub enum Action {
     EditEntry,
     /// Install the file the file page shows.
     InstallEntry,
+    /// Install the zip the file page shows as a root module.
+    InstallAsModule,
     /// Write the file the editor page shows as it now stands.
     SaveText,
     /// Open the page of the permissions of the entry the file page shows.
@@ -382,6 +442,23 @@ pub enum Action {
     PickSecurity(Security),
     /// Close the list open over the page, choosing nothing.
     CloseChoices,
+    /// Choose the KMI at this place in KernelSU's list.
+    KernelSuKmi(usize),
+    /// Write the module the KMI names rather than the chosen `kernelsu.ko`.
+    KernelSuModuleBuiltIn,
+    /// Write the backup KernelSU's page found back into its boot image.
+    RestoreKernelSu,
+    /// Write the backup Magisk's page found back into its boot image.
+    RestoreMagisk,
+    /// Open the module at this place in the list.
+    ModuleOpen(usize),
+    /// Switch the module at this place on or off.
+    ModuleToggle(usize),
+    /// Mark the module at this place to go at the next start, or keep it.
+    ModuleRemove(usize),
+    /// Choose which root manager patches the new slot after an install,
+    /// or none; both cannot be installed together.
+    SetAutoRoot(AutoRoot),
     /// Ask the update server for the newest system.
     CheckUpdate,
     /// Download the newest system's full package, or carry on downloading
@@ -427,6 +504,16 @@ pub enum Shot {
     Held,
 }
 
+/// What the slot's vbmeta says of the checks the bootloader makes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AvbStatus {
+    pub partition: String,
+    pub verity: bool,
+    pub verification: bool,
+    /// The bootloader is unlocked, which writing the flags needs.
+    pub unlocked: bool,
+}
+
 /// Work the runtime carries out on the UI's behalf.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
@@ -463,8 +550,44 @@ pub enum Effect {
     /// Read what the boot control holds of the slots, telling it with
     /// [`App::set_boot_slots`].
     ReadSlots,
-    ReadRootModules,
-    SetRootModule { id: String, change: RootChange },
+    /// Read the vbmeta flags of the slot, telling them with [`App::set_avb`].
+    ReadAvb,
+    /// Read what KernelSU and the phone say, telling it with
+    /// [`App::set_kernel_su`].
+    ReadKernelSu,
+    /// Write the KMI named into the current slot's boot image, telling how
+    /// it goes with [`App::kernel_su_started`], [`App::kernel_su_progress`]
+    /// and [`App::kernel_su_ended`].
+    InstallKernelSu { kmi: String, module: Option<String> },
+    /// Download the latest KernelSU release and write its KMI into the
+    /// current slot.
+    InstallKernelSuLatest { kmi: String, module: Option<String> },
+    /// Write back the boot image KernelSU replaced, telling how it goes as
+    /// an install does.
+    RestoreKernelSu,
+    /// Read what Magisk and the phone say, telling it with
+    /// [`App::set_magisk`].
+    ReadMagisk,
+    /// Write Magisk into the current slot's boot image, telling how it goes
+    /// with [`App::magisk_started`], [`App::magisk_progress`] and
+    /// [`App::magisk_ended`].
+    InstallMagisk,
+    /// Write back the boot image Magisk replaced, telling how it goes as an
+    /// install does.
+    RestoreMagisk,
+    /// Read the modules the phone's own system loads, telling them with
+    /// [`App::set_modules`].
+    ReadModules,
+    /// Switch the module in this folder on or off.
+    ModuleSwitch { id: String, on: bool },
+    /// Mark the module in this folder to go at the next start, or keep it.
+    ModuleRemove { id: String, on: bool },
+    /// Install the zip at this path through the phone's root manager,
+    /// telling how it went with [`App::report`].
+    ModuleInstall { path: String },
+    /// Write the vbmeta flags of both slots, telling how it went with
+    /// [`App::avb_changed`].
+    SetAvb { verity: bool, verification: bool },
     /// Have the bootloader start this slot next, telling how it went with
     /// [`App::slot_switched`].
     SetSlot(Slot),
@@ -489,6 +612,9 @@ pub enum Effect {
     /// List the folder at this path from the top of a place, to choose a
     /// file to install in, telling what it holds with [`App::set_place`].
     ReadPlace(Place, String),
+    /// Read a place's files to choose a `kernelsu.ko` in, telling them with
+    /// [`App::set_ko_files`].
+    ReadKoPlace(Place, String),
     /// Open the data partition as far as it opens with nothing a user
     /// knows, telling what waits with [`App::data_waiting`] or why it did
     /// not open with [`App::data_failed`].
@@ -532,6 +658,8 @@ pub enum Effect {
     /// Give an entry a new name; how it went comes back with
     /// [`App::renamed`].
     Rename { path: String, name: String },
+    /// Make a folder called `name` in the folder at `path`.
+    Mkdir { path: String, name: String },
     /// Give an entry these permission bits; how it went comes back with
     /// [`App::mode_set`].
     SetMode { path: String, mode: u32 },
@@ -618,6 +746,9 @@ enum Drag {
     /// `at` is when it came down: held long enough over an entry of the file
     /// manager, it opens what can be done with that entry.
     Press { x: f32, y: f32, action: Option<Action>, edge: Option<bool>, at: u64 },
+    /// A finger on a dialog over the page: it answers when the finger
+    /// lifts, and nothing behind the dialog moves meanwhile.
+    Modal { action: Option<Action> },
     /// A press held long enough to have done its work; nothing it does
     /// counts until it lifts.
     Held,
@@ -1168,6 +1299,10 @@ pub struct App {
     /// off, under the backlight held then, and comes up as the panel lights.
     curtain: Fade,
     darkening: Option<f32>,
+    /// The new-folder dialog and its keyboard rising over the file page, or
+    /// sinking away from it.
+    folder_open: Option<Spring>,
+    folder_close: Option<Spring>,
     /// The charging screen, from when a cable goes in until it has gone,
     /// with the level and what the charger does drawn for it, and the
     /// screen it is drawn on while it comes or goes over the page.
@@ -1259,6 +1394,8 @@ impl App {
             bright: full_brightness(),
             curtain: Fade::shown(BRIGHTEN, DARKEN),
             darkening: None,
+            folder_open: None,
+            folder_close: None,
             charging: None,
             charge_art: None,
             charge_canvas: None,
@@ -1331,7 +1468,9 @@ impl App {
                 || self.morph.is_some()
                 || self.turn.is_some()
                 || self.row_press.is_some_and(|p| p.changing(now) || p.gone(now))
-                || self.glowing());
+                || self.glowing()
+                || self.folder_open.is_some()
+                || self.folder_close.is_some());
         // The content going dark or coming up, and the charging screen's
         // tide, move a frame at a time while the panel is lit.
         let lit = self.panel(now).is_some();
@@ -1477,6 +1616,30 @@ impl App {
             self.dirty = true;
             if b.at(now).1 {
                 self.bounce = None;
+            }
+        }
+        if let Some(spring) = self.folder_open {
+            let (offset, done) = spring.at(now);
+            self.state.new_folder_rise = offset.max(0.0);
+            self.refresh();
+            if done {
+                self.state.new_folder_rise = 0.0;
+                self.folder_open = None;
+            }
+        }
+        if let Some(spring) = self.folder_close {
+            let (offset, done) = spring.at(now);
+            self.state.new_folder_rise = (1000.0 + offset).clamp(0.0, 1000.0);
+            self.refresh();
+            if done {
+                self.state.new_folder_rise = 1000.0;
+                self.folder_close = None;
+                self.state.new_folder = false;
+                self.state.new_folder_closing = false;
+                self.state.new_folder_default = false;
+                self.state.new_folder_cursor = 0;
+                self.state.new_name.clear();
+                self.refresh();
             }
         }
         if let Some((target, spring)) = self.seek {

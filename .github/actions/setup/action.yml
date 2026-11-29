@@ -7,6 +7,21 @@ description: >-
 runs:
   using: composite
   steps:
+    # The KernelSU and Magisk payloads are not kept in the repo; the root
+    # crate embeds them with include_bytes!, so every job that compiles
+    # fetches them first, at the versions the port was made with.
+    - name: Install zsh for the payload fetch scripts
+      shell: bash
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq zsh
+    - name: Fetch the KernelSU and Magisk payloads
+      shell: bash
+      env:
+        SKYWARD_KSU_TAG: v3.3.1
+        SKYWARD_MAGISK_TAG: v31.1
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        zsh scripts/fetch-kernelsu.sh
+        zsh scripts/fetch-magisk.sh
     - name: Install the toolchain rust-toolchain.toml names
       shell: bash
       run: rustup toolchain install

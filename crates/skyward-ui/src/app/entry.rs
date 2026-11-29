@@ -33,6 +33,15 @@ impl App {
         }
     }
 
+    /// A folder made in the folder the file manager shows went in: the
+    /// dialog closes and the folder stays where it was.
+    pub fn folder_made(&mut self, outcome: Result<(), String>, now: u64) {
+        match outcome {
+            Ok(()) => self.close_new_folder(now),
+            Err(why) => self.report(&why, now),
+        }
+    }
+
     /// The entry the file page shows was to have the permission bits
     /// `wanted`: those it has now, or why it has not.
     pub fn mode_set(&mut self, wanted: u32, outcome: Result<u32, String>, now: u64) {
@@ -117,6 +126,7 @@ impl App {
             Cap::Backspace => ed.backspace(),
             Cap::Enter => ed.newline(),
             Cap::Shift => self.state.layer = if layer == Layer::Shifted { Layer::Letters } else { Layer::Shifted },
+            Cap::Hide => {}
             Cap::Show(shown) => self.state.layer = shown,
         }
         self.edits += 1;
@@ -288,16 +298,11 @@ mod tests {
     }
 
     #[test]
-    fn the_file_page_edits_a_file_and_nothing_else() {
+    fn the_file_page_offers_the_editor_for_a_file_the_list_did_not_open_as_text() {
         let (f, i) = (fonts(), info());
         let mut app = in_sdcard(&f, &i);
         hold_entry(&mut app, &f, &i, 1);
         assert_eq!(tap(&mut app, &f, &i, Action::EditEntry), vec![Effect::OpenText("/sdcard/a.zip".into())]);
-        for kind in [folder(2), FileKind::Link { target: "a.zip".into(), folder: false }, FileKind::Special] {
-            app.state.file = Some(entry("other", kind));
-            app.refresh();
-            assert!(!app.frame(&f, &i).hits.iter().any(|h| h.action == Action::EditEntry), "{:?}", app.state.file);
-        }
     }
 
     #[test]

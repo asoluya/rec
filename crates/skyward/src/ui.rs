@@ -2,12 +2,14 @@ use crate::backup;
 use crate::decrypt::{self, Decryptor};
 use crate::filework;
 use crate::haptics::Haptics;
-use crate::relabel;
-use crate::input::{monotonic_ms, Event, Inputs};
+use crate::input::{ Event, Inputs, monotonic_ms};
 use crate::merge;
+use crate::modules;
 use crate::partwork;
 use crate::pty;
 use crate::readings::{Reading, Readings};
+use crate::relabel;
+use crate::root;
 use crate::secure;
 use crate::services;
 use crate::settings;
@@ -15,14 +17,15 @@ use crate::systems;
 use crate::updates;
 use crate::wipe::{self, Eraser, Step};
 use crate::wlan;
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{Context, Result,anyhow, ensure};
 use skyward_block::fsck::Fixed;
+use skyward_block::usb::{self, Drive};
 use skyward_block::{fstab, mount, probe};
 use skyward_config::{DeviceConfig, Service};
 use skyward_crypto::data::{Closed, Opened};
+use skyward_files::Ownership;
 use skyward_install::asked::{self, Needs};
 use skyward_install::{Detach, Installer, Options};
-use skyward_modules::root as root_modules;
 use skyward_sys::bcb::{self, Work, REFORMATS};
 use skyward_sys::control::{Control, Request};
 use skyward_sys::Power;
@@ -32,14 +35,17 @@ use skyward_net::download::{self, Failure};
 use skyward_net::http::Servers;
 use skyward_net::release::{Installed, Release, Unanswered};
 use skyward_net::wlan::{Power as WlanPower, Stage as Joining, Wlan};
+use skyward_sys::Power;
+use skyward_sys::bcb::{self, REFORMATS, Work};
+use skyward_sys::control::{Control, Request};
 use skyward_sys::sleep::{Sleeper, Slept};
 use skyward_sys::uevent;
 use skyward_systems::Who;
 use skyward_ui::app::{
-    App, Asked, BackupAt, BackupEnd, BackupEntry, BackupRefusal, ClashChoice, Data, DownloadEnd, Effect, EraseStop, FileKind, FileOp,
-    FileRow, FileTask, FsAction, FsRow, Have, Held, ItemEnd, ItemState, JobEnd, Keys, MountFailure, Part, PartKind, PartStop, Place,
-    RenameRefused, Screen, Shot, SkywardEnd, SkywardStage, Target, UsbDrive, UsbLink, Wipe, DATA_OPENING, DATA_PARTITION, DOWNLOADS,
-    INSTALL_UNFINISHED, USB_DRIVE,
+    App, Asked, BackupAt, BackupEnd, BackupEntry, BackupRefusal, ClashChoice, DATA_OPENING,
+    DATA_PARTITION, DOWNLOADS, Data, DownloadEnd, Effect, EraseStop, FileKind, FileOp,
+    FileRow, FileTask, FsAction, FsRow, Have, Held, INSTALL_UNFINISHED, ItemEnd, ItemState, JobEnd, KernelSuEnd, Keys, MountFailure, Part, PartKind, PartStop, Place,
+    RenameRefused, Screen, Shot, SkywardEnd, SkywardStage, Target, USB_DRIVE, UsbDrive, UsbLink, Wipe,
 };
 use skyward_ui::fmt::TimeZone;
 use skyward_ui::settings::Keeper;
@@ -177,6 +183,13 @@ fn normal_max(max: u32) -> Result<u32> {
     let (normal, full) = (cell(normal)?, cell(full)?);
     ensure!(normal > 0 && normal <= full, "panel {name}: normal maximum {normal} out of {full}");
     Ok((f64::from(max) * f64::from(normal) / f64::from(full)).round() as u32)
+}
+
+/// Put the WLAN away before the phone leaves the recovery.
+fn put_radio_away(wlan: &mut Option<wlan::Worker>) {
+    if let Some(worker) = wlan.take() {
+        worker.stop();
+    }
 }
 
 /// Leave recovery for the chosen target.
@@ -340,6 +353,13 @@ fn list(app: &mut App, folder: String) -> Result<()> {
 fn list_place(app: &mut App, place: Place, folder: String) -> Result<()> {
     let files = read_folder(&in_place(place, &folder)).map_err(|e| format!("{e:#}"));
     app.set_place(place, folder, files, unix_now()?);
+    Ok(())
+}
+
+/// The folder a `kernelsu.ko` is chosen in, with the modules it holds.
+fn list_ko_place(app: &mut App, place: Place, folder: String) -> Result<()> {
+    let files = read_folder(&in_place(place, &folder)).map_err(|e| format!("{e:#}"));
+    app.set_ko_place(place, folder, files, unix_now()?);
     Ok(())
 }
 
@@ -986,18 +1006,6 @@ fn read_mounts(services: &[Service]) -> Result<Vec<skyward_ui::app::MountRow>> {
     Ok(rows)
 }
 
-/// What the phone's boot control holds of the slots, or why it cannot be
-/// asked.
-fn root_module_data(app: &App) -> Result<PathBuf> {
-    let data = Path::new(skyward_crypto::data::MOUNT);
-    ensure!(app.state.place_open(Place::Storage) && mount::is_mount_point(data)?, "decrypt the data partition first");
-    Ok(data.join("adb"))
-}
-
-fn read_root_modules(app: &App) -> Result<Vec<root_modules::Module>, String> {
-    root_module_data(app).and_then(|adb| root_modules::list(&adb, Path::new("/metadata"))).map_err(|e| format!("{e:#}"))
-}
-
 fn read_slots() -> Result<skyward_vab::BootSlots, String> {
     let read = || -> Result<skyward_vab::BootSlots> {
         let (binder, hardware) = (skyward_binder::driver::Binder::open()?, skyward_binder::driver::Binder::hardware()?);
@@ -1062,7 +1070,7 @@ fn installed(cfg: &DeviceConfig, info: &skyward_info::DeviceInfo) -> Result<Inst
         device: prop("ro.product.mod_device")?,
         version: prop(&cfg.device.os_version_prop)?,
         android: prop("ro.build.version.release")?,
-        unlocked: skyward_block::boot_param("androidboot.flash.locked")?.as_deref() == Some("0"),
+        unlocked: info.boot.unlocked.unwrap_or(false),
     })
 }
 
@@ -1186,6 +1194,10 @@ struct Pages<'a> {
     /// storage while that is open; one that does not start says why on
     /// screen, and the recovery carries on.
     transfer: Option<Transfer>,
+    /// The folder served to the network while the WLAN is joined and the
+    /// shared storage is open, and when starting it last failed.
+    serve: Option<crate::fileserve::Server>,
+    serve_at: Option<Instant>,
     /// A sideload has the port, which goes back to rest once it ends.
     sideloading: bool,
     misc: PathBuf,
@@ -1255,6 +1267,21 @@ struct Pages<'a> {
     /// Asking GitHub for Skyward's newest release, and updating to it.
     skyward_checker: Option<updates::Worker>,
     skyward_updater: Option<updates::Worker>,
+    /// Writing KernelSU into the current slot.
+    root_worker: Option<root::Worker>,
+    /// Writing Magisk into the current slot.
+    magisk_worker: Option<root::Worker>,
+    /// Installing a module's zip through the phone's root manager.
+    modules_worker: Option<modules::Worker>,
+    /// The install that asked for the new slot to be patched would have
+    /// left once it finished; it waits for the patch.
+    auto_root_leaves: bool,
+    /// Slots after the first that the same install wrote and the patch is
+    /// still to write root into.
+    auto_root_slots: Vec<skyward_vab::Slot>,
+    /// The root patches left the phone ready to go, but a merge it asked
+    /// for is still writing: the phone leaves once that is done.
+    merge_leaves: bool,
     /// The terminal page's shell, from when the page first asks for one.
     shell: Option<pty::Shell>,
     /// The USB drive plugged in, looked for each second.
@@ -1383,6 +1410,8 @@ impl<'a> Pages<'a> {
             }
         };
         app.state.phone_logs = cfg.wipe.logs.len();
+        app.state.avb_writable = cfg.avb.writable;
+        app.state.avb_verification_writable = cfg.avb.verification;
         // Skyward lives in a recovery partition of each slot where the phone
         // has them, and the install page then offers to keep it there. Such a
         // phone holds a second system where it also has boot and init_boot
@@ -1447,6 +1476,8 @@ impl<'a> Pages<'a> {
             fastboot,
             port_at,
             transfer,
+            serve: None,
+            serve_at: None,
             sideloading: false,
             misc: bcb::misc(),
             kept: request.work.lasts(),
@@ -1480,6 +1511,12 @@ impl<'a> Pages<'a> {
             downloader: None,
             skyward_checker: None,
             skyward_updater: None,
+            root_worker: None,
+            magisk_worker: None,
+            modules_worker: None,
+            auto_root_leaves: false,
+            auto_root_slots: Vec::new(),
+            merge_leaves: false,
             shell: None,
             plugged: None,
             seen: None,
@@ -1632,6 +1669,7 @@ impl<'a> Pages<'a> {
         let now = monotonic_ms();
         if self.leave_at.is_some_and(|at| now >= at) {
             self.leave_at = None;
+            put_radio_away(&mut self.wlan);
             power(self.leave)?;
         }
         if !self.touch_known && self.started.elapsed() >= TOUCH_WAIT {
@@ -1676,9 +1714,13 @@ impl<'a> Pages<'a> {
         self.merge_told(now)?;
         self.systems_told(now)?;
         self.wlan_told()?;
+        self.serve_files()?;
         self.keep_settings(now)?;
         self.updates_told(now)?;
         self.skyward_told(now)?;
+        self.root_told(now)?;
+        self.magisk_told(now)?;
+        self.modules_told(now);
         self.decrypt_told(now)?;
         self.shell_told()?;
         self.take_in(drive_told, now)?;
@@ -1875,6 +1917,15 @@ impl<'a> Pages<'a> {
         if let Some(u) = &self.skyward_updater {
             fds.push(u.fd());
         }
+        if let Some(r) = &self.root_worker {
+            fds.push(r.fd());
+        }
+        if let Some(r) = &self.magisk_worker {
+            fds.push(r.fd());
+        }
+        if let Some(m) = &self.modules_worker {
+            fds.push(m.fd());
+        }
         if let Some(s) = &self.systems_worker {
             fds.push(s.fd());
         }
@@ -1901,6 +1952,9 @@ impl<'a> Pages<'a> {
             || self.downloader.is_some()
             || self.skyward_checker.is_some()
             || self.skyward_updater.is_some()
+            || self.root_worker.is_some()
+            || self.magisk_worker.is_some()
+            || self.modules_worker.is_some()
             || systems_busy;
         let joining = self.app.state.wlan.as_ref().and_then(|w| w.joined.as_ref()).is_some_and(|j| matches!(j.stage, Joining::Joining | Joining::Addressing));
         let running = match &self.shell {
@@ -1933,11 +1987,129 @@ impl<'a> Pages<'a> {
     fn mounts(&self) -> Result<Vec<skyward_ui::app::MountRow>, String> {
         read_mounts(self.programs).map_err(|e| format!("{e:#}"))
     }
+
+    /// The vbmeta flags of the slot the phone runs from, as its header
+    /// holds them.
+    fn avb_status(&self) -> Result<skyward_ui::app::AvbStatus, String> {
+        let slot = skyward_vab::current_slot().map_err(|e| format!("{e:#}"))?.ok_or("not an A/B phone")?;
+        let suffix = if slot == skyward_vab::Slot::A { "_a" } else { "_b" };
+        let state = skyward_install::avb::read(Path::new(skyward_block::BY_NAME), suffix).map_err(|e| format!("{e:#}"))?;
+        let unlocked = self.info.boot.unlocked.unwrap_or(false);
+        let (verity, verification) = (state.verity_enabled(), state.verification_enabled());
+        Ok(skyward_ui::app::AvbStatus { partition: state.partition, verity, verification, unlocked })
+    }
+
+    /// Write the flags to both slots, as the AVB page asks, and read the
+    /// running slot back.
+    fn set_avb(&self, verity: bool, verification: bool) -> Result<skyward_ui::app::AvbStatus, String> {
+        let unlocked = self.info.boot.unlocked.unwrap_or(false);
+        if !unlocked {
+            return Err("the bootloader is locked; vbmeta is not written".into());
+        }
+        let dir = Path::new(skyward_block::BY_NAME);
+        skyward_install::avb::set_verity(dir, &["_a", "_b"], verity).map_err(|e| format!("{e:#}"))?;
+        skyward_install::avb::set_verification(dir, &["_a", "_b"], verification).map_err(|e| format!("{e:#}"))?;
+        skyward_sys::kmsg(&format!("vbmeta flags written on both slots: verity={verity}, verification={verification}"))
+            .map_err(|e| format!("{e:#}"))?;
+        self.avb_status()
+    }
 }
 
 /// What the work under way told since the last turn, each kind of work
 /// taken in by a method of its own.
 impl Pages<'_> {
+    /// An install finished and the Root setting asks for the new slot to
+    /// be patched: write the root already on the phone into that slot.
+    fn start_auto_root(&mut self, slot: skyward_vab::Slot, now: u64) -> Result<bool> {
+        if self.app.state.data != Data::Open {
+            return self.auto_root_skipped("the data partition is not open", now);
+        }
+        if self.installer.is_some() {
+            return self.auto_root_skipped("an installer is still running", now);
+        }
+        if self.root_worker.is_some() || self.magisk_worker.is_some() {
+            return self.auto_root_skipped("a root image is being written already", now);
+        }
+        match self.app.state.auto_root {
+            skyward_ui::app::AutoRoot::None => Ok(false),
+            skyward_ui::app::AutoRoot::KernelSu => {
+                if root::installed_root() != Some(root::InstalledRoot::KernelSu) {
+                    return self.auto_root_skipped("KernelSU is not the installed root", now);
+                }
+                let Some(kmi) = root::auto_kmi(&self.info) else {
+                    return self.auto_root_skipped("no KernelSU KMI is known", now);
+                };
+                let module = match root::auto_module() {
+                    Ok(module) => module,
+                    Err(why) => return self.auto_root_skipped(&why, now),
+                };
+                skyward_sys::kmsg(&format!("patching KernelSU {kmi} into slot {} after the install", slot.letter()))?;
+                self.app.kernel_su_started();
+                self.root_worker = Some(root::Worker::start(root::Task::InstallKernelSu { kmi, slot: Some(slot), module })?);
+                Ok(true)
+            }
+            skyward_ui::app::AutoRoot::Magisk => {
+                if root::installed_root() != Some(root::InstalledRoot::Magisk) {
+                    return self.auto_root_skipped("Magisk is not the installed root", now);
+                }
+                skyward_sys::kmsg(&format!("patching Magisk into slot {} after the install", slot.letter()))?;
+                self.app.magisk_started();
+                self.magisk_worker = Some(root::Worker::start(root::Task::InstallMagisk { slot: Some(slot) })?);
+                Ok(true)
+            }
+        }
+    }
+
+    /// The install asked for the new slot to be patched, but this phone
+    /// cannot: say why, where the user is looking.
+    fn auto_root_skipped(&mut self, why: &str, now: u64) -> Result<bool> {
+        skyward_sys::kmsg(&format!("the new slot was not patched: {why}"))?;
+        self.app.root_failed(why, now);
+        Ok(false)
+    }
+
+    /// A slot's root image was written; patch the next slot the same
+    /// install wrote, or let the phone leave once neither is left.
+    fn auto_root_ended(&mut self, succeeded: bool, failure: Option<String>, now: u64) -> Result<()> {
+        if !std::mem::take(&mut self.auto_root_leaves) {
+            return Ok(());
+        }
+        if !succeeded {
+            self.auto_root_slots.clear();
+            self.merge_leaves = false;
+            if let Some(why) = failure {
+                self.app.root_failed(&why, now);
+            }
+            return Ok(());
+        }
+        if let Some(next) = self.auto_root_slots.first().copied() {
+            self.auto_root_slots.remove(0);
+            if self.start_auto_root(next, now)? {
+                self.auto_root_leaves = true;
+            } else {
+                self.auto_root_slots.clear();
+                self.leave_when_ready(now);
+            }
+        } else {
+            self.leave_when_ready(now);
+        }
+        Ok(())
+    }
+
+    /// The phone may leave once nothing else is writing: a merge the same
+    /// install asked for keeps it here until it ends.
+    fn leave_when_ready(&mut self, now: u64) {
+        if self.root_worker.is_some() || self.magisk_worker.is_some() {
+            self.auto_root_leaves = true;
+        } else if self.merger.is_some() {
+            self.merge_leaves = true;
+        } else if self.eraser.is_some() {
+            self.erase_leaves = true;
+        } else {
+            self.leave_at = Some(now + LEAVE_AFTER_MS);
+        }
+    }
+
     /// What the installer told: its page follows it, and its end starts
     /// what the package, the request or rescue asked for after it.
     fn installer_told(&mut self, now: u64) -> Result<()> {
@@ -1948,6 +2120,17 @@ impl Pages<'_> {
             let installed = matches!(ev, Told::Finished(Outcome::Installed { .. } | Outcome::Ran { .. }));
             let wipe_after = matches!(ev, Told::Finished(Outcome::Installed { wipe: true, .. }));
             let script_cache = matches!(ev, Told::Finished(Outcome::Ran { wipe_cache: true, .. }));
+            let merge_slot = match &ev {
+                Told::Finished(Outcome::Installed { slot, .. }) => Some(*slot),
+                _ => None,
+            };
+            let auto_slots = match &ev {
+                Told::Finished(Outcome::Installed { slot, wipe: false, .. }) => vec![*slot],
+                Told::Finished(Outcome::Flashed { partition, slots }) if matches!(partition.as_str(), "boot" | "init_boot") => {
+                    if slots.is_empty() { skyward_vab::current_slot()?.into_iter().collect() } else { slots.clone() }
+                }
+                _ => Vec::new(),
+            };
             // A second system installed is read for the pages to show.
             if matches!(ev, Told::Done(Outcome::SystemInstalled { .. }) | Told::Finished(Outcome::SystemInstalled { .. })) {
                 self.systems_worker.as_mut().context("a second system went in on a phone that cannot hold one")?.send(systems::Task::Read);
@@ -1982,13 +2165,62 @@ impl Pages<'_> {
                 if matches!(self.request.work, Work::Sideload { .. } | Work::Update(_) | Work::Rescue) {
                     self.done_with_request()?;
                 }
-                let (leaves, cache_after) = match &self.request.work {
+                let (mut leaves, cache_after) = match &self.request.work {
                     Work::Sideload { auto_reboot } => (*auto_reboot, script_cache),
                     Work::Update(update) => (installed, script_cache || (installed && update.wipe_cache)),
                     _ => (false, script_cache),
                 };
+                let leave_wanted = leaves;
+                let auto_root = match auto_slots.split_first() {
+                    Some((first, rest)) => {
+                        let started = self.start_auto_root(*first, now)?;
+                        if started {
+                            self.auto_root_slots = rest.to_vec();
+                        }
+                        started
+                    }
+                    None => false,
+                };
+                if auto_root {
+                    // The root write goes on before the phone leaves; the
+                    // patch's end asks to leave again.
+                    self.auto_root_leaves = leaves;
+                    leaves = false;
+                } else if self.root_worker.is_some() || self.magisk_worker.is_some() {
+                    // A boot image is being written: nothing may leave until
+                    // it is whole, whatever this install in the same breath
+                    // says.
+                    leaves = false;
+                }
                 if cache_after && !self.app.state.cache_partition {
                     skyward_sys::kmsg("the install asked for the cache partition to be erased, and the phone has none")?;
+                }
+                // An update whose snapshots are not merged cannot start:
+                // merge it here and now when the install page asks, before
+                // the phone is let go, whether the request would have left
+                // at once or not.
+                if let Some(slot) = merge_slot
+                    && self.app.state.merge_after
+                    && !wipe_after
+                    && self.merger.is_none()
+                {
+                    skyward_sys::kmsg(&format!("merging the update in slot {} after the install", slot.letter()))?;
+                    match merge::Merger::start(slot, true) {
+                        Ok(merger) => {
+                            self.merger = Some(merger);
+                            self.app.set_update(Standing::Merging(0.0));
+                            self.merge_leaves = leave_wanted;
+                            leaves = false;
+                        }
+                        Err(e) => {
+                            // Leaving now would leave the new slot
+                            // unmerged, which is a phone that cannot start.
+                            self.app.report(&skyward_ui::fmt::merge_failed(self.app.state.lang, &format!("{e:#}")), now);
+                            self.auto_root_leaves = false;
+                            self.erase_leaves = false;
+                            leaves = false;
+                        }
+                    }
                 }
                 if wipe_after {
                     ensure!(self.eraser.is_none(), "erasing is under way already");
@@ -1999,7 +2231,7 @@ impl Pages<'_> {
                     self.eraser = Some(parts_wipe(&mut self.app, vec![Step::Cache], &self.cfg.wipe.logs, false, None)?);
                     self.erase_leaves = leaves;
                 } else if leaves {
-                    self.leave_at = Some(now + LEAVE_AFTER_MS);
+                    self.leave_when_ready(now);
                 }
                 // Rescue asked to come back is told so in misc, as
                 // Android's own recovery tells it.
@@ -2007,6 +2239,7 @@ impl Pages<'_> {
                     if again {
                         bcb::write(&self.misc, &bcb::Bcb { command: "boot-rescue".into(), args: Vec::new() })?;
                     }
+                    put_radio_away(&mut self.wlan);
                     power(target)?;
                 }
             }
@@ -2019,6 +2252,7 @@ impl Pages<'_> {
     fn eraser_told(&mut self, now: u64) -> Result<()> {
         let told = self.eraser.as_ref().map(Eraser::events).unwrap_or_default();
         let mut erased = false;
+        let mut leaves = false;
         for ev in told {
             match ev {
                 // Rescue's page says only that erasing is under way.
@@ -2059,7 +2293,7 @@ impl Pages<'_> {
                         bcb::clear(&self.misc)?;
                     }
                     if outcome.is_ok() && self.erase_leaves {
-                        self.leave_at = Some(now + LEAVE_AFTER_MS);
+                        leaves = true;
                     }
                     self.app.erase_ended(outcome.map_err(erase_stop), now);
                     // Users of a data partition erased whole have no
@@ -2076,6 +2310,10 @@ impl Pages<'_> {
         if erased {
             self.eraser = None;
             self.keeper.remade();
+            if leaves {
+                self.erase_leaves = false;
+                self.leave_when_ready(now);
+            }
         }
         Ok(())
     }
@@ -2190,10 +2428,14 @@ impl Pages<'_> {
     fn merge_told(&mut self, now: u64) -> Result<()> {
         let Some(m) = &self.merger else { return Ok(()) };
         let slot = self.info.slot.context("only an A/B phone merges an update")?;
+        let mut merged = false;
         for ev in m.events() {
             match ev {
                 merge::Event::Looked(look) => {
                     eprintln!("merge {look:?}");
+                    if matches!(look, Merge::Done | Merge::NeedsReboot) {
+                        merged = true;
+                    }
                     self.app.set_update(match look {
                         Merge::Going(done) => Standing::Merging(done),
                         Merge::Done | Merge::NeedsReboot => Standing::Merged,
@@ -2215,6 +2457,19 @@ impl Pages<'_> {
             self.read_at = Instant::now();
             read_details(self.cfg, &mut self.info, &mut self.unread.details)?;
             self.app.refresh();
+            if std::mem::take(&mut self.merge_leaves) {
+                // A merge that did not finish leaves the new slot unable to
+                // start; the phone stays here rather than restart into it,
+                // even where a root write of the same install is still to
+                // end.
+                if merged {
+                    self.leave_when_ready(now);
+                } else {
+                    self.auto_root_leaves = false;
+                    self.erase_leaves = false;
+                    skyward_sys::kmsg("the update is not merged, so the phone stays in the recovery")?;
+                }
+            }
         }
         Ok(())
     }
@@ -2241,6 +2496,7 @@ impl Pages<'_> {
                     }
                     self.switch_asked = false;
                     self.switched = true;
+                    put_radio_away(&mut self.wlan);
                     power(Target::System)?;
                 }
                 systems::Event::Failed(why) => {
@@ -2256,6 +2512,39 @@ impl Pages<'_> {
                     if !self.switched {
                         self.app.set_systems(read);
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Serve the owner's shared storage over the WLAN, once the network is
+    /// joined and the storage is open, so a computer on the same network can
+    /// take a package or an image without a cable. The server is let go when
+    /// either goes.
+    fn serve_files(&mut self) -> Result<()> {
+        let ready = self.app.state.file_serve
+            && self.app.state.online()
+            && self.app.state.place_open(Place::Storage);
+        if !ready {
+            self.serve = None;
+            self.app.set_file_serve_url(None);
+            return Ok(());
+        }
+        let retry = self.serve_at.is_some_and(|at| at.elapsed() < Duration::from_secs(10));
+        if self.serve.is_none() && !retry {
+            match crate::fileserve::Server::start(PathBuf::from("/sdcard"), 8080) {
+                Ok(server) => {
+                    let url = server.url();
+                    skyward_sys::kmsg(&format!("the shared storage is served at {url}"))?;
+                    self.app.set_file_serve_url(Some(url));
+                    self.serve = Some(server);
+                    self.serve_at = None;
+                }
+                Err(e) => {
+                    self.app.set_file_serve_url(None);
+                    skyward_sys::kmsg(&format!("the shared storage is not served: {e:#}"))?;
+                    self.serve_at = Some(Instant::now());
                 }
             }
         }
@@ -2398,6 +2687,90 @@ impl Pages<'_> {
             self.skyward_updater = None;
         }
         Ok(())
+    }
+
+    /// What writing KernelSU told: its page follows the stages, and its end
+    /// is read again so the page shows what is now on the phone.
+    fn root_told(&mut self, now: u64) -> Result<()> {
+        let told = self.root_worker.as_ref().map(root::Worker::events).unwrap_or_default();
+        let mut ended = false;
+        let mut succeeded = false;
+        let mut failure = None;
+        for ev in told {
+            match ev {
+                root::Event::Stage(stage) => self.app.kernel_su_progress(stage),
+                root::Event::Fetched(version) => self.app.kernel_su_fetched(version, now),
+                root::Event::Fallback(why) => self.app.kernel_su_fallback(why, now),
+                root::Event::Ended(end) => {
+                    succeeded = !matches!(end, KernelSuEnd::Failed(_));
+                    if let KernelSuEnd::Failed(why) = &end {
+                        failure = Some(why.clone());
+                    }
+                    skyward_sys::kmsg(&format!("writing KernelSU ended: {end:?}"))?;
+                    self.app.kernel_su_ended(end, now);
+                    ended = true;
+                }
+            }
+        }
+        if ended {
+            self.root_worker = None;
+            self.app.set_kernel_su(root::status(&self.info));
+            self.auto_root_ended(succeeded, failure, now)?;
+        }
+        Ok(())
+    }
+
+    /// What writing Magisk told: its page follows the stages, and its end is
+    /// read again so the page shows what is now on the phone.
+    fn magisk_told(&mut self, now: u64) -> Result<()> {
+        let told = self.magisk_worker.as_ref().map(root::Worker::events).unwrap_or_default();
+        let mut ended = false;
+        let mut succeeded = false;
+        let mut failure = None;
+        for ev in told {
+            match ev {
+                root::Event::Stage(stage) => self.app.magisk_progress(stage),
+                root::Event::Fetched(_) | root::Event::Fallback(_) => {}
+                root::Event::Ended(end) => {
+                    succeeded = !matches!(end, KernelSuEnd::Failed(_));
+                    if let KernelSuEnd::Failed(why) = &end {
+                        failure = Some(why.clone());
+                    }
+                    skyward_sys::kmsg(&format!("writing Magisk ended: {end:?}"))?;
+                    self.app.magisk_ended(end, now);
+                    ended = true;
+                }
+            }
+        }
+        if ended {
+            self.magisk_worker = None;
+            self.app.set_magisk(root::magisk_status(&self.info));
+            self.auto_root_ended(succeeded, failure, now)?;
+        }
+        Ok(())
+    }
+
+    /// A module zip installed through the phone's root manager; the page
+    /// is read again so it shows where the module waits.
+    fn modules_told(&mut self, now: u64) {
+        let told = self.modules_worker.as_ref().map(modules::Worker::events).unwrap_or_default();
+        let mut ended = false;
+        for ev in told {
+            match ev {
+                modules::Event::Ended(Ok(manager)) => {
+                    self.app.module_installed(&manager, now);
+                    ended = true;
+                }
+                modules::Event::Ended(Err(why)) => {
+                    self.app.report(&why, now);
+                    ended = true;
+                }
+            }
+        }
+        if ended {
+            self.modules_worker = None;
+            self.app.set_modules(modules::read());
+        }
     }
 
     /// How opening the data partition, or a user's own files in it, ended.
@@ -2613,12 +2986,39 @@ impl Pages<'_> {
             // Leaving is the user's answer to whatever the request
             // still kept in misc asked.
             Effect::Reboot(target) => {
+                // Leaving while a merge or a boot image write is under way
+                // is what leaves the phone unable to start.
+                if self.merger.is_some() {
+                    self.app.report_merging(now);
+                    return Ok(Vec::new());
+                }
+                if self.root_worker.is_some() {
+                    self.app.report_kernel_su_busy(now);
+                    return Ok(Vec::new());
+                }
+                if self.magisk_worker.is_some() {
+                    self.app.report_magisk_busy(now);
+                    return Ok(Vec::new());
+                }
                 self.done_with_request()?;
+                put_radio_away(&mut self.wlan);
                 power(target)?
             }
             Effect::Dismiss => self.done_with_request()?,
-            Effect::FactoryReset => self.reset_asked(now)?,
-            Effect::Wipe(chosen) => self.wipe(chosen, now)?,
+            Effect::FactoryReset => {
+                if self.merger.is_some() {
+                    self.app.report_merging(now);
+                } else {
+                    self.reset_asked(now)?;
+                }
+            }
+            Effect::Wipe(chosen) => {
+                if self.merger.is_some() {
+                    self.app.report_merging(now);
+                } else {
+                    self.wipe(chosen, now)?;
+                }
+            }
             Effect::Install => self.installer.as_ref().context("no installer holds an update")?.install(),
             Effect::StartShell(folder) => self.start_shell(&folder, now)?,
             // A shell that will not take keys is the page's to report; the
@@ -2663,16 +3063,75 @@ impl Pages<'_> {
             Effect::Cancel => self.cancel_install(now)?,
             Effect::ReadMounts => self.app.set_mounts(self.mounts()),
             Effect::ReadSlots => self.app.set_boot_slots(read_slots()),
-            Effect::ReadRootModules => {
-                self.app.set_root_modules(read_root_modules(&self.app));
+            Effect::ReadAvb => self.app.set_avb(self.avb_status()),
+            Effect::ReadKernelSu => self.app.set_kernel_su(root::status(&self.info)),
+            Effect::InstallKernelSu { kmi, module } => {
+                ensure!(self.root_worker.is_none(), "KernelSU is being written already");
+                ensure!(self.magisk_worker.is_none(), "Magisk is being written already");
+                ensure!(self.installer.is_none(), "an installer is running already");
+                ensure!(self.systems_worker.as_ref().is_none_or(|w| !systems::Worker::busy(w)), "the second system is being written");
+                skyward_sys::kmsg(&format!("writing KernelSU {kmi} into the current slot"))?;
+                self.root_worker = Some(root::Worker::start(root::Task::InstallKernelSu { kmi, slot: None, module })?);
             }
-            Effect::SetRootModule { id, change } => {
-                let result = root_module_data(&self.app)
-                    .and_then(|adb| root_modules::change(&adb, Path::new("/metadata"), &id, change))
-                    .map_err(|e| format!("{e:#}"));
-                self.app.set_root_modules(read_root_modules(&self.app));
-                self.app.root_module_changed(result, now);
+            Effect::InstallKernelSuLatest { kmi, module } => {
+                ensure!(self.root_worker.is_none(), "KernelSU is being written already");
+                ensure!(self.magisk_worker.is_none(), "Magisk is being written already");
+                ensure!(self.installer.is_none(), "an installer is running already");
+                ensure!(self.systems_worker.as_ref().is_none_or(|w| !systems::Worker::busy(w)), "the second system is being written");
+                skyward_sys::kmsg(&format!("fetching and writing the latest KernelSU {kmi} into the current slot"))?;
+                let servers = self.servers.clone();
+                self.root_worker = Some(root::Worker::start(root::Task::InstallKernelSuLatest { kmi, slot: None, servers, module })?);
             }
+            Effect::RestoreKernelSu => {
+                ensure!(self.root_worker.is_none(), "KernelSU is being written already");
+                ensure!(self.magisk_worker.is_none(), "Magisk is being written already");
+                ensure!(self.installer.is_none(), "an installer is running already");
+                ensure!(self.systems_worker.as_ref().is_none_or(|w| !systems::Worker::busy(w)), "the second system is being written");
+                skyward_sys::kmsg("restoring the stock boot image KernelSU replaced")?;
+                self.root_worker = Some(root::Worker::start(root::Task::RestoreKernelSu)?);
+            }
+            Effect::ReadMagisk => self.app.set_magisk(root::magisk_status(&self.info)),
+            Effect::InstallMagisk => {
+                ensure!(self.magisk_worker.is_none(), "Magisk is being written already");
+                ensure!(self.root_worker.is_none(), "KernelSU is being written already");
+                ensure!(self.installer.is_none(), "an installer is running already");
+                ensure!(self.systems_worker.as_ref().is_none_or(|w| !systems::Worker::busy(w)), "the second system is being written");
+                skyward_sys::kmsg("writing Magisk into the current slot")?;
+                self.magisk_worker = Some(root::Worker::start(root::Task::InstallMagisk { slot: None })?);
+            }
+            Effect::RestoreMagisk => {
+                ensure!(self.magisk_worker.is_none(), "Magisk is being written already");
+                ensure!(self.root_worker.is_none(), "KernelSU is being written already");
+                ensure!(self.installer.is_none(), "an installer is running already");
+                ensure!(self.systems_worker.as_ref().is_none_or(|w| !systems::Worker::busy(w)), "the second system is being written");
+                skyward_sys::kmsg("restoring the stock boot image Magisk replaced")?;
+                self.magisk_worker = Some(root::Worker::start(root::Task::RestoreMagisk)?);
+            }
+            Effect::ReadModules => self.app.set_modules(modules::read()),
+            Effect::ModuleSwitch { id, on } => {
+                ensure!(self.modules_worker.is_none(), "a module is being installed already");
+                if let Err(e) = modules::switch(&id, on) {
+                    skyward_sys::kmsg(&format!("module {id} is not switched: {e:#}"))?;
+                    self.app.report(&format!("{e:#}"), now);
+                }
+                self.app.set_modules(modules::read());
+            }
+            Effect::ModuleRemove { id, on } => {
+                ensure!(self.modules_worker.is_none(), "a module is being installed already");
+                if let Err(e) = modules::remove(&id, on) {
+                    skyward_sys::kmsg(&format!("module {id} is not marked: {e:#}"))?;
+                    self.app.report(&format!("{e:#}"), now);
+                }
+                self.app.set_modules(modules::read());
+            }
+            Effect::ModuleInstall { path } => {
+                ensure!(self.modules_worker.is_none(), "a module is being installed already");
+                ensure!(self.app.state.data != Data::Closed, "the data partition is not open");
+                skyward_sys::kmsg(&format!("installing {path} as a module"))?;
+                self.modules_worker = Some(modules::Worker::start(path)?);
+            }
+
+            Effect::SetAvb { verity, verification } => self.app.avb_changed(self.set_avb(verity, verification), now),
             Effect::SetSlot(slot) => self.app.slot_switched(set_slot(slot), now),
             Effect::ReadSystems => self.systems()?.send(systems::Task::Read),
             // An install still under way may yet write the boot
@@ -2740,6 +3199,7 @@ impl Pages<'_> {
             }
             Effect::ReadDir(folder) => list(&mut self.app, folder)?,
             Effect::ReadPlace(place, folder) => list_place(&mut self.app, place, folder)?,
+            Effect::ReadKoPlace(place, folder) => list_ko_place(&mut self.app, place, folder)?,
             Effect::Paste { op, path, into, clash } => self.paste(op, path, into, clash, now)?,
             Effect::Delete(path) => {
                 ensure!(self.worker.is_none(), "work on files is under way already");
@@ -2845,6 +3305,34 @@ impl Pages<'_> {
                 Err(e) if e.is::<skyward_files::Taken>() => self.app.renamed(Err(RenameRefused::Taken), now),
                 Err(e) => self.app.renamed(Err(RenameRefused::Failed(format!("{e:#}"))), now),
             },
+            Effect::Mkdir { path, name } => {
+                let dir = if name.starts_with('/') {
+                    PathBuf::from(&name)
+                } else {
+                    Path::new(&path).join(&name)
+                };
+                let safe = !dir.components().any(|part| {
+                    matches!(
+                        part,
+                        std::path::Component::ParentDir | std::path::Component::CurDir
+                    )
+                });
+                let made = if !safe {
+                    Err("the folder path holds . or ..".to_string())
+                } else if dir.exists() {
+                    Err(format!("{} already exists", dir.display()))
+                } else {
+                    fs::create_dir_all(&dir).map_err(|e| format!("{e:#}"))
+                };
+                match made {
+                    Ok(()) => {
+                        let folder = path.clone();
+                        list(&mut self.app, folder)?;
+                        self.app.folder_made(Ok(()), now);
+                    }
+                    Err(e) => self.app.folder_made(Err(e), now),
+                }
+            }
             // A partition that will not mount, or is in use, is the
             // page's to report; the recovery carries on.
             Effect::Mount(base) => {

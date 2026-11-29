@@ -5,7 +5,7 @@
 //! a time zone by its name in the tz database, a part or a place by its
 //! name, so a later version that lists them otherwise reads them the same.
 
-use crate::app::{Place, State, SystemZone, SCREEN_OFF, TIME_ZONES};
+use crate::app::{AutoRoot, Place, State, SystemZone, SCREEN_OFF, TIME_ZONES};
 use crate::Lang;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,15 @@ pub struct Settings {
     pub vibration: f32,
     /// A computer connected over USB is offered internal storage.
     pub file_transfer: bool,
+    /// The owner's shared storage is served over the WLAN, read-only.
+    pub file_serve: bool,
+    /// The root manager that patches the new slot after an update, by its
+    /// name; none while nothing is to be patched.
+    pub auto_root: String,
+    /// Fetch the latest KernelSU release for the next install.
+    pub kernel_su_online: bool,
+    /// An update applied from the install page is merged there and then.
+    pub merge_after: bool,
     pub install: Install,
     pub backup: Backup,
     pub logs: Logs,
@@ -134,6 +143,10 @@ impl Settings {
             vibrate: state.vibrate,
             vibration: state.vibration,
             file_transfer: state.file_transfer,
+            file_serve: state.file_serve,
+            auto_root: state.auto_root.name().to_string(),
+            kernel_su_online: state.kernel_su_online,
+            merge_after: state.merge_after,
             install: Install { check_signature: state.check_signature, keep_recovery: state.keep_recovery },
             backup: Backup {
                 parts: names(&state.backup, &PARTS),
@@ -196,6 +209,10 @@ impl Settings {
             state.vibration = self.vibration;
         }
         state.file_transfer = self.file_transfer;
+        state.file_serve = self.file_serve;
+        state.auto_root = AutoRoot::named(&self.auto_root).unwrap_or_default();
+        state.kernel_su_online = self.kernel_su_online;
+        state.merge_after = self.merge_after;
         state.check_signature = self.install.check_signature;
         state.keep_recovery = self.install.keep_recovery;
         state.backup = picked(&self.backup.parts, &PARTS);
@@ -328,6 +345,10 @@ mod tests {
             vibrate: false,
             vibration: 0.4,
             file_transfer: false,
+            file_serve: false,
+            auto_root: String::new(),
+            kernel_su_online: false,
+            merge_after: false,
             check_signature: true,
             keep_recovery: false,
             backup: [false, true, true, true, false],

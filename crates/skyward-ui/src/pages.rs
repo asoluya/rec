@@ -20,7 +20,6 @@ use crate::icons::{self, Icon};
 use crate::widgets::{self, Caption, Detail, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
 use skyward_info::{DeviceInfo, VERSION};
 use skyward_install::{Outcome, Place as FlashPlace, Reflash, Refusal, Stage};
-use skyward_modules::root::{Change as RootChange, Module as RootModule};
 use skyward_net::download::Progress;
 use skyward_net::supplicant::Security;
 use skyward_net::wlan::{Bands, Network, Power, Stage as Joining};
@@ -70,18 +69,27 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Mount => mount(cx),
         Screen::Install => install(cx),
         Screen::Choose(place) => choose(cx, place),
+        Screen::ChooseKo(place) => choose_ko(cx, place),
         Screen::Installing => installing(cx),
         Screen::About => about(cx),
         Screen::Specs => specs(cx),
         Screen::ScreenOff => screen_off(cx),
         Screen::Search => search(cx),
+        Screen::FileSearch => file_search(cx),
+        Screen::FileSort => file_sort_page(cx),
         Screen::Backup => backup(cx),
         Screen::Restore => restore(cx),
         Screen::RestoreBackup => restore_backup(cx),
         Screen::BackupJob => backup_job(cx),
         Screen::Advanced => advanced(cx),
-        Screen::RootModules => root_modules(cx),
-        Screen::RootModule => root_module(cx),
+        Screen::Root => root(cx),
+        Screen::KernelSu => kernel_su(cx),
+        Screen::KernelSuKmi => kernel_su_kmi(cx),
+        Screen::KernelSuModule => kernel_su_module(cx),
+        Screen::Magisk => magisk(cx),
+        Screen::Modules => modules(cx),
+        Screen::ModuleInfo => module_info(cx),
+        Screen::Avb => avb_page(cx),
         Screen::Files => files(cx),
         Screen::FileInfo => file_info(cx),
         Screen::Permissions => permissions(cx),
@@ -106,6 +114,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::CantStart => cant_start(cx),
         Screen::Unhandled => unhandled(cx),
         Screen::Rename => rename(cx),
+        Screen::Places => places(cx),
         Screen::Clash => clash(cx),
         Screen::FileJob => file_job(cx),
         Screen::Wlan => wlan(cx),
@@ -130,7 +139,9 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         Confirm::Backup => (confirm::BACK_UP, false),
         Confirm::Restore => (confirm::RESTORE, true),
         Confirm::Slot => (confirm::SWITCH, true),
-        Confirm::RootModule => (confirm::CHANGE, s.root_change == Some(RootChange::Remove)),
+        Confirm::KernelSu => (texts::kernel_su::INSTALL, true),
+        Confirm::Magisk => (texts::magisk::INSTALL, true),
+        Confirm::Avb => (texts::local::AVB_WRITE, true),
         Confirm::FactoryReset => (confirm::FACTORY_RESET, true),
         Confirm::DeleteEntry | Confirm::DeleteBackup => (confirm::DELETE, true),
         Confirm::Install => (confirm::INSTALL, false),
@@ -305,6 +316,94 @@ pub fn home(cx: &Ctx) -> Frame {
 
 /// What the home page says beside its entry to the systems: the one that
 /// starts, where a second system is installed, once they are read.
+pub fn root(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let top = t.m.content_top;
+    let mut rows = Vec::new();
+    let mut acts = Vec::new();
+    let kernel = kernel_su_value(cx);
+    let magisk = magisk_value(cx);
+    let modules = modules_value(cx);
+    rows.push(
+        Row::new(l.pick(texts::kernel_su::TITLE))
+            .icon(Rgba::rgb(0x1e, 0x11, 0x0d), Icon::KernelSu)
+            .trail(kernel.as_deref().map_or(Trail::Arrow, Trail::Value)),
+    );
+    acts.push(Action::Open(Screen::KernelSu));
+    rows.push(
+        Row::new(l.pick(texts::magisk::TITLE))
+            .icon(Rgba::rgb(0x00, 0xaf, 0x9c), Icon::Magisk)
+            .trail(magisk.as_deref().map_or(Trail::Arrow, Trail::Value)),
+    );
+    acts.push(Action::Open(Screen::Magisk));
+    rows.push(
+        Row::new(l.pick(texts::modules::TITLE)).icon(PURPLE, Icon::Layers).trail(modules.as_deref().map_or(Trail::Arrow, Trail::Value)),
+    );
+    acts.push(Action::Open(Screen::Modules));
+    let list = widgets::list(&mut c, t, f, top, &rows);
+    let mut out = hits(&list.rows, &acts);
+    let section = widgets::section(&mut c, t, f, list.bottom + t.m.card_gap, l.pick(texts::root::AUTO_PATCH));
+    let choices = [AutoRoot::None, AutoRoot::KernelSu, AutoRoot::Magisk];
+    let labels = [l.pick(texts::root::NONE), l.pick(texts::kernel_su::TITLE), l.pick(texts::magisk::TITLE)];
+    let auto_rows: Vec<Row> = choices
+        .iter()
+        .zip(labels)
+        .map(|(choice, label)| Row::new(label).trail(Trail::Check(s.auto_root == *choice)))
+        .collect();
+    let auto = widgets::list(&mut c, t, f, section, &auto_rows);
+    out.extend(hits(&auto.rows, &choices.map(Action::SetAutoRoot)));
+    let y = widgets::footnote(&mut c, t, f, auto.bottom, l.pick(texts::root::AUTO_PATCH_NOTE));
+    Frame::new(t, fit(c, t, y), out, l.pick(texts::root::TITLE), top)
+}
+
+/// What the page says beside its KernelSU entry once it has been read.
+fn kernel_su_value(cx: &Ctx) -> Option<String> {
+    let l = cx.state.lang;
+    match &cx.state.kernel_su {
+        None => None,
+        Some(Err(_)) => Some(l.pick(texts::kernel_su::NOT_READ).to_string()),
+        Some(Ok(status)) if status.installed => Some(status.version.clone().unwrap_or_else(|| l.pick(texts::kernel_su::INSTALLED).to_string())),
+        Some(Ok(_)) => Some(l.pick(texts::kernel_su::NOT_INSTALLED).to_string()),
+    }
+}
+
+/// What the page says beside its Magisk entry once it has been read.
+fn magisk_value(cx: &Ctx) -> Option<String> {
+    let l = cx.state.lang;
+    match &cx.state.magisk {
+        None => None,
+        Some(Err(_)) => Some(l.pick(texts::kernel_su::NOT_READ).to_string()),
+        Some(Ok(status)) if status.installed => Some(status.version.clone().unwrap_or_else(|| l.pick(texts::kernel_su::INSTALLED).to_string())),
+        Some(Ok(_)) => Some(l.pick(texts::kernel_su::NOT_INSTALLED).to_string()),
+    }
+}
+
+/// What the page says beside its Root entry: the manager installed, if one
+/// has been read.
+fn root_value(cx: &Ctx) -> Option<&'static str> {
+    let l = cx.state.lang;
+    match (&cx.state.kernel_su, &cx.state.magisk) {
+        (Some(Ok(k)), _) if k.installed => Some(l.pick(texts::kernel_su::TITLE)),
+        (_, Some(Ok(m))) if m.installed => Some(l.pick(texts::magisk::TITLE)),
+        (Some(Ok(_)), Some(Ok(_))) => Some(l.pick(texts::kernel_su::NOT_INSTALLED)),
+        _ => None,
+    }
+}
+
+/// What the page says beside its module entry once the folders are read.
+fn modules_value(cx: &Ctx) -> Option<String> {
+    let l = cx.state.lang;
+    match &cx.state.modules {
+        None => None,
+        Some(Err(_)) => Some(l.pick(texts::modules::NOT_READ).to_string()),
+        Some(Ok(list)) => Some(list.len().to_string()),
+    }
+}
+
+/// What the home page says beside its entry to the systems: the one that
+/// starts, where a second system is installed, once they are read.
+
 fn systems_value(cx: &Ctx) -> Option<String> {
     let l = cx.state.lang;
     match &cx.state.systems {
@@ -361,12 +460,34 @@ pub fn settings(cx: &Ctx) -> Frame {
     ]);
     out.extend(hits(&general.rows, &[Action::Open(Screen::Language), Action::Open(Screen::TimeZone)]));
     y = widgets::section(&mut c, t, f, general.bottom, "USB");
-    let usb = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::settings::FILE_TRANSFER)).icon(BLUE, Icon::Usb).trail(Trail::Switch(s.file_transfer))]);
-    out.extend(hits(&usb.rows, &[Action::Toggle(Switch::FileTransfer)]));
+    let serve_note = if !s.file_serve {
+        None
+    } else if !s.data.storage_open() {
+        Some(l.pick(texts::decrypt::NEEDED))
+    } else if !s.online() {
+        Some(l.pick(texts::update::WLAN_FIRST))
+    } else {
+        s.file_serve_url.as_deref()
+    };
+    let serve = Row::new(l.pick(texts::local::WIRELESS_TRANSFER)).icon(BLUE, Icon::Wlan).trail(Trail::Switch(s.file_serve));
+    let serve = match serve_note {
+        Some(note) => serve.subtitle(note),
+        None => serve,
+    };
+    let usb = widgets::list(&mut c, t, f, y, &[
+        Row::new(l.pick(texts::settings::FILE_TRANSFER)).icon(BLUE, Icon::Usb).trail(Trail::Switch(s.file_transfer)),
+        serve,
+    ]);
+    out.extend(hits(&usb.rows, &[Action::Toggle(Switch::FileTransfer), Action::Toggle(Switch::FileServe)]));
     y = widgets::footnote(&mut c, t, f, usb.bottom, l.pick(texts::settings::FILE_TRANSFER_NOTE));
+    let note = l.pick(texts::local::WIRELESS_NOTE);
+    y = widgets::footnote(&mut c, t, f, y, note);
     y = widgets::section(&mut c, t, f, y, l.pick(texts::settings::DEBUGGING));
-    let debug = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal)]);
-    out.extend(hits(&debug.rows, &[Action::Open(Screen::Terminal)]));
+    let debug = widgets::list(&mut c, t, f, y, &[
+        Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal),
+        Row::new(l.pick(texts::local::AVB_CHECKS)).icon(SLATE, Icon::Shield),
+    ]);
+    out.extend(hits(&debug.rows, &[Action::Open(Screen::Terminal), Action::Open(Screen::Avb)]));
     y = widgets::section(&mut c, t, f, debug.bottom, l.pick(texts::settings::ABOUT));
     let mut rows = vec![Row::new(l.pick(texts::page::ABOUT)).trail(Trail::Value(VERSION))];
     let mut opens = vec![Action::Open(Screen::About)];
@@ -412,6 +533,33 @@ pub fn screen_off(cx: &Ctx) -> Frame {
         widgets::footnote(&mut c, t, f, y, l.pick(texts::screen_off::STAYS_ON));
     }
     Frame::new(t, c, hits(&times.rows, &picks), l.pick(texts::page::SCREEN_TIMEOUT), top)
+}
+
+/// How the file manager orders the entries of a folder.
+pub fn file_sort_page(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let top = t.m.content_top;
+    let mut out = Vec::new();
+    let rows: Vec<Row> = SORT_KEYS.iter().map(|&k| Row::new(fmt::sort_name(l, k)).trail(Trail::Check(s.sort == k))).collect();
+    let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::local::SORT_BY));
+    let list = widgets::list(&mut c, t, f, y, &rows);
+    let picks: Vec<Action> = (0..SORT_KEYS.len()).map(Action::SortKey).collect();
+    out.extend(hits(&list.rows, &picks));
+    let y = widgets::section(&mut c, t, f, list.bottom, l.pick(texts::local::SORT_ORDER));
+    let order = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[
+            Row::new(l.pick(texts::files::SORT_ASC)).trail(Trail::Check(!s.sort_desc)),
+            Row::new(l.pick(texts::files::SORT_DESC)).trail(Trail::Check(s.sort_desc)),
+        ],
+    );
+    out.extend(hits(&order.rows, &[Action::SortOrder(false), Action::SortOrder(true)]));
+    let y = widgets::footnote(&mut c, t, f, order.bottom, l.pick(texts::local::SORT_NOTE));
+    Frame::new(t, fit(c, t, y), out, l.pick(texts::local::FILE_SORTING), top)
 }
 
 /// Mount manager: the slot's partitions, each with a switch to mount it
@@ -716,7 +864,7 @@ fn code(cx: &Ctx, mut c: Canvas, user: u32, keys: Keys, checking: bool) -> Frame
     let bottom = match keys {
         Keys::Letters => {
             let top = m.h as f32 - widgets::keyboard_height(t);
-            let caps = widgets::keyboard(&mut c, t, f, l, top, s.layer, s.key_held(), l.pick(texts::page::DECRYPT));
+            let caps = widgets::keyboard(&mut c, t, f, l, top, s.layer, s.key_held(), l.pick(texts::page::DECRYPT), false);
             if !checking {
                 out.extend(caps.into_iter().map(|(rect, cap)| Hit { rect, action: Action::Type(cap) }));
             }
@@ -869,9 +1017,11 @@ pub fn install(cx: &Ctx) -> Frame {
     let y = widgets::footnote(&mut c, t, f, methods.bottom, what);
     let y = widgets::section(&mut c, t, f, y, l.pick(texts::common::OPTIONS));
     let check = Row::new(l.pick(texts::install::VERIFY_SIGNATURES)).trail(Trail::Switch(cx.state.check_signature));
-    let signature = widgets::list(&mut c, t, f, y, &[check]);
-    out.extend(hits(&signature.rows, &[Action::Toggle(Switch::Signature)]));
+    let merge = Row::new(l.pick(texts::local::MERGE_AFTER)).trail(Trail::Switch(cx.state.merge_after));
+    let signature = widgets::list(&mut c, t, f, y, &[check, merge]);
+    out.extend(hits(&signature.rows, &[Action::Toggle(Switch::Signature), Action::Toggle(Switch::MergeAfter)]));
     let mut y = widgets::footnote(&mut c, t, f, signature.bottom, l.pick(texts::install::VERIFY_SIGNATURES_NOTE));
+    y = widgets::footnote(&mut c, t, f, y, l.pick(texts::local::MERGE_NOTE));
     if cx.state.recovery_partitions {
         let row = Row::new(l.pick(texts::install::FLASH_SKYWARD_AGAIN)).trail(Trail::Switch(cx.state.keep_recovery));
         let options = widgets::list(&mut c, t, f, y + t.m.card_gap, &[row]);
@@ -1499,7 +1649,7 @@ pub fn wipe(cx: &Ctx) -> Frame {
 /// is, and its keys as touch targets.
 fn keyboard_hits(c: &mut Canvas, t: &Theme, f: &Fonts, s: &State, enter: &str, out: &mut Vec<Hit>) -> f32 {
     let top = t.m.h as f32 - widgets::keyboard_height(t);
-    let keys = widgets::keyboard(c, t, f, s.lang, top, s.layer, s.key_held(), enter);
+    let keys = widgets::keyboard(c, t, f, s.lang, top, s.layer, s.key_held(), enter, false);
     out.extend(keys.into_iter().map(|(rect, cap)| Hit { rect, action: Action::Type(cap) }));
     top
 }
@@ -1933,7 +2083,7 @@ pub fn advanced(cx: &Ctx) -> Frame {
         Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal),
         Row::new(l.pick(texts::page::RELABEL)).icon(PURPLE, Icon::Shield),
         Row::new(l.pick(texts::page::FILESYSTEMS)).icon(RED, Icon::Mount),
-        Row::new(l.pick(texts::root_modules::TITLE)).icon(PURPLE, Icon::Layers),
+        Row::new(l.pick(texts::root::TITLE)).icon(RED, Icon::Shield).trail(root_value(cx).map_or(Trail::Arrow, Trail::Value)),
         Row::new(l.pick(texts::page::LOGS)).icon(ORANGE, Icon::Log),
         Row::new(l.pick(texts::page::UPDATE)).icon(GREEN, Icon::Layers).trail(Trail::Value(update_value(cx))),
     ]);
@@ -1942,92 +2092,420 @@ pub fn advanced(cx: &Ctx) -> Frame {
         Action::Open(Screen::Terminal),
         Action::Open(Screen::Relabel),
         Action::Open(Screen::Filesystems),
-        Action::Open(Screen::RootModules),
+        Action::Open(Screen::Root),
         Action::Open(Screen::Logs),
         Action::Open(Screen::Update),
     ]);
     Frame::new(t, fit(c, t, tools.bottom), out, l.pick(texts::page::ADVANCED), top)
 }
 
-fn root_modules(cx: &Ctx) -> Frame {
+/// The vbmeta flags of the slot: dm-verity, the bootloader's verification,
+/// and the swipe that writes them to both slots.
+pub fn avb_page(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
-    let title = l.pick(texts::root_modules::TITLE);
-    let top = t.m.content_top.round();
     let mut c = page(cx);
-    let mut out = Vec::new();
-    if !s.data.storage_open() {
-        let y = widgets::paragraph(&mut c, t, f, top, l.pick(texts::toast::DECRYPT_FIRST));
-        let list = widgets::list(&mut c, t, f, y + t.m.card_gap, &[Row::new(l.pick(texts::page::DECRYPT))]);
-        out.extend(hits(&list.rows, &[Action::Open(Screen::Decrypt)]));
-    } else {
-        match &s.root_modules {
-            Some(Ok(modules)) if !modules.is_empty() => {
-                let pitch = t.m.dp(65.0).round();
-                let edges = (0..=modules.len()).map(|row| top + row as f32 * pitch).collect();
-                let rows = Rows { edges, action: Some(Action::OpenRootModule) };
-                return Frame { rows: Some(rows), ..Frame::new(t, c, out, title, top) };
-            }
-            Some(Ok(_)) => { widgets::paragraph(&mut c, t, f, top, l.pick(texts::root_modules::EMPTY)); }
-            Some(Err(why)) => { widgets::paragraph(&mut c, t, f, top, why); }
-            None => {}
-        }
-    }
-    Frame::new(t, c, out, title, top)
-}
-
-fn root_status(l: Lang, module: &RootModule) -> &'static str {
-    use texts::root_modules::*;
-    l.pick(if module.remove { PENDING } else if module.disabled { DISABLED } else { ENABLED })
-}
-
-fn root_module(cx: &Ctx) -> Frame {
-    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
-    let title = l.pick(texts::root_modules::TITLE);
     let top = t.m.content_top;
-    let mut c = long_page(cx);
     let mut out = Vec::new();
-    let Some(module) = s.selected_root_module().filter(|_| s.data.storage_open()) else {
-        let why = s.root_modules.as_ref().and_then(|result| result.as_ref().err()).map_or(l.pick(texts::common::UNREADABLE), String::as_str);
-        widgets::paragraph(&mut c, t, f, top, why);
-        return Frame::new(t, c, out, title, top);
+    let status = match &s.avb {
+        None => l.pick(texts::local::AVB_READING).to_string(),
+        Some(Err(e)) => format!("{}: {e}", l.pick(texts::local::AVB_READ_FAILED)),
+        Some(Ok(st)) => format!(
+            "{}  ·  {}  ·  verity {}  verification {}",
+            st.partition,
+            if st.unlocked { l.pick(texts::local::AVB_UNLOCKED) } else { l.pick(texts::local::AVB_LOCKED) },
+            if st.verity { l.pick(texts::local::AVB_ON) } else { l.pick(texts::local::AVB_OFF) },
+            if st.verification { l.pick(texts::local::AVB_ON) } else { l.pick(texts::local::AVB_OFF) }
+        ),
     };
+    let facts = widgets::list(&mut c, t, f, top, &[Row::new(status.as_str()).trail(Trail::None)]);
+    let mut y = facts.bottom + t.m.dp(10.0);
+    if matches!(s.avb.as_ref(), Some(Ok(_))) {
+        let verity = if s.avb_writable {
+            Trail::Switch(s.avb_verity)
+        } else {
+            Trail::Value(l.pick(if s.avb_verity { texts::local::AVB_ON } else { texts::local::AVB_OFF }))
+        };
+        let verification = if s.avb_writable && s.avb_verification_writable {
+            Trail::Switch(s.avb_verification)
+        } else {
+            Trail::Value(l.pick(if s.avb_verification { texts::local::AVB_ON } else { texts::local::AVB_OFF }))
+        };
+        let rows = [Row::new("dm-verity").trail(verity), Row::new(l.pick(texts::local::AVB_BOOT_VERIFICATION)).trail(verification)];
+        let switches = widgets::list(&mut c, t, f, y, &rows);
+        let mut actions = Vec::new();
+        if s.avb_writable {
+            actions.push(Action::Toggle(Switch::AvbVerity));
+        }
+        if s.avb_writable && s.avb_verification_writable {
+            actions.push(Action::Toggle(Switch::AvbVerification));
+        }
+        out.extend(hits(&switches.rows, &actions));
+        y = switches.bottom;
+    }
+    if let Some(Ok(st)) = &s.avb
+        && (s.avb_verity != st.verity || s.avb_verification != st.verification)
+    {
+        let (label, danger) = confirm_label(Confirm::Avb, s);
+        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), label, danger, s.confirm);
+        out.push(Hit { rect: track, action: Action::Confirm(Confirm::Avb) });
+        y = track.y + track.h;
+    }
+    if let Some(said) = &s.avb_notice {
+        let note = widgets::footnote(&mut c, t, f, y, said);
+        y = note;
+    }
+    let note = l.pick(if !s.avb_writable {
+        texts::local::AVB_UNSUPPORTED
+    } else if !s.avb_verification_writable {
+        texts::local::AVB_VERITY_ONLY
+    } else {
+        texts::local::AVB_NOTE
+    });
+    let y = widgets::footnote(&mut c, t, f, y, note);
+    Frame::new(t, fit(c, t, y), out, "AVB", top)
+}
+
+pub fn kernel_su_kmi(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let top = t.m.content_top;
+    let status = match &s.kernel_su {
+        Some(Ok(status)) => status,
+        Some(Err(why)) => {
+            let mut row = Row::new(l.pick(texts::kernel_su::NOT_READ));
+            row.sub = Some(why.as_str());
+            let list = widgets::list(&mut c, t, f, top, &[row]);
+            return Frame::new(t, fit(c, t, list.bottom), Vec::new(), l.pick(texts::kernel_su::KMI), top);
+        }
+        None => {
+            let y = widgets::footnote(&mut c, t, f, top, l.pick(texts::kernel_su::READING));
+            return Frame::new(t, fit(c, t, y), Vec::new(), l.pick(texts::kernel_su::KMI), top);
+        }
+    };
+    let chosen = s.kernel_su_kmi.or(status.default).unwrap_or(0);
+    let labels: Vec<String> = status.kmis.iter().map(|k| format!("Android {} · {}", k.android, k.kernel)).collect();
+    let rows: Vec<Row> = labels
+        .iter()
+        .zip(&status.kmis)
+        .enumerate()
+        .map(|(at, (label, kmi))| Row::new(label).icon(BLUE, Icon::Layers).subtitle(&kmi.target).trail(Trail::Check(at == chosen)))
+        .collect();
+    let list = widgets::list(&mut c, t, f, top, &rows);
+    let out = hits(&list.rows, &(0..status.kmis.len()).map(Action::KernelSuKmi).collect::<Vec<_>>());
+    let y = widgets::footnote(&mut c, t, f, list.bottom, l.pick(texts::kernel_su::NOTE));
+    Frame::new(t, fit(c, t, y), out, l.pick(texts::kernel_su::KMI), top)
+}
+
+/// KernelSU's kernel module: the one its KMI carries, or a `kernelsu.ko`
+/// chosen from internal storage or a USB drive.
+pub fn kernel_su_module(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let top = t.m.content_top;
+    let mut out = Vec::new();
+    let current = s.kernel_su_ko.as_deref().unwrap_or_else(|| l.pick(texts::kernel_su::BUILT_IN));
+    let facts = [(l.pick(texts::kernel_su::LOCAL_MODULE), current.to_string())];
+    let mut y = widgets::info_card(&mut c, t, f, top, &facts);
+    y += t.m.dp(10.0);
+    let usb = match &s.usb_drive {
+        Some(UsbDrive::Shown) => texts::install::CHOOSE_ON_USB_DRIVE,
+        Some(UsbDrive::Unreadable(_)) => texts::usb_drive::UNREADABLE,
+        None => texts::usb_drive::WANTED,
+    };
+    // Internal storage opens with the data partition, which the decrypt
+    // page opens or tells why it does not.
+    let (storage, storage_action) = if s.data.storage_open() {
+        (texts::kernel_su::CHOOSE_KO, Action::Open(Screen::ChooseKo(Place::Storage)))
+    } else if s.data == Data::Erased {
+        (texts::data::ERASED, Action::Open(Screen::Decrypt))
+    } else {
+        (texts::decrypt::NEEDED, Action::Open(Screen::Decrypt))
+    };
+    let rows = [
+        Row::new(place_name(l, Place::Storage)).icon(BLUE, Icon::Phone).subtitle(l.pick(storage)),
+        Row::new(place_name(l, Place::UsbDrive)).icon(PURPLE, Icon::UsbDrive).subtitle(l.pick(usb)),
+        Row::new(l.pick(texts::kernel_su::BUILT_IN)).icon(BLUE, Icon::Layers).trail(Trail::Check(s.kernel_su_ko.is_none())),
+    ];
+    let list = widgets::list(&mut c, t, f, y, &rows);
+    out.extend(hits(&list.rows, &[
+        storage_action,
+        Action::Open(Screen::ChooseKo(Place::UsbDrive)),
+        Action::KernelSuModuleBuiltIn,
+    ]));
+    let y = widgets::footnote(&mut c, t, f, list.bottom, l.pick(texts::kernel_su::KO_NOTE));
+    Frame::new(t, fit(c, t, y), out, l.pick(texts::kernel_su::LOCAL_MODULE), top)
+}
+
+/// KernelSU's payloads: the KMI the kernel picks first, any other the user
+/// chooses, and the swipe that writes the chosen one into the current slot.
+pub fn kernel_su(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let top = t.m.content_top;
+    let mut out = Vec::new();
+    let status = match &s.kernel_su {
+        None => {
+            let y = widgets::footnote(&mut c, t, f, top, l.pick(texts::kernel_su::READING));
+            return Frame::new(t, fit(c, t, y), out, l.pick(texts::kernel_su::TITLE), top);
+        }
+        Some(Err(why)) => {
+            let mut row = Row::new(l.pick(texts::kernel_su::NOT_READ));
+            row.sub = Some(why.as_str());
+            let list = widgets::list(&mut c, t, f, top, &[row]);
+            return Frame::new(t, fit(c, t, list.bottom), out, l.pick(texts::kernel_su::TITLE), top);
+        }
+        Some(Ok(status)) => status,
+    };
+    let chosen = s.kernel_su_kmi.or(status.default).unwrap_or(0);
+    let picked = status.kmis.get(chosen);
+    let state = l.pick(if status.installed { texts::kernel_su::INSTALLED } else { texts::kernel_su::NOT_INSTALLED }).to_string();
     let facts = [
-        (l.pick(texts::files::NAME), module.name.clone()),
-        (l.pick(texts::common::LOCATION), format!("/data/adb/modules/{}", module.id)),
-        (l.pick(texts::root_modules::STATUS), root_status(l, module).into()),
+        (l.pick(texts::kernel_su::STATUS), state),
+        (l.pick(texts::fonts::VERSION), status.version.clone().unwrap_or_else(|| l.pick(texts::kernel_su::NONE).to_string())),
+        (l.pick(texts::kernel_su::TARGET), picked.map(|k| k.target.clone()).unwrap_or_default()),
     ];
     let mut y = widgets::info_card(&mut c, t, f, top, &facts);
-    let changes = root_changes(module);
-    if changes.is_empty() {
-        y = widgets::footnote(&mut c, t, f, y, l.pick(texts::root_modules::READ_ONLY));
-    } else {
-        use texts::root_modules::*;
-        let rows: Vec<Row> = changes.iter().map(|&change| {
-            let label = l.pick(match change {
-                RootChange::Enable => ENABLE,
-                RootChange::Disable => DISABLE,
-                RootChange::Remove => REMOVE,
-                RootChange::UndoRemove => UNDO_REMOVE,
-            });
-            Row::new(label).trail(Trail::Check(s.root_change == Some(change)))
-        }).collect();
-        let actions: Vec<_> = changes.into_iter().map(Action::ChooseRootChange).collect();
-        let list = widgets::list(&mut c, t, f, y + t.m.card_gap, &rows);
-        out.extend(hits(&list.rows, &actions));
-        y = list.bottom;
-        if s.root_change.is_some() {
-            let (label, danger) = confirm_label(Confirm::RootModule, s);
-            let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
-            y = track.y + track.h;
-            out.push(Hit { rect: track, action: Action::Confirm(Confirm::RootModule) });
+    y += t.m.dp(10.0);
+    let kmi_value = picked.map(|k| k.id.clone()).unwrap_or_else(|| l.pick(texts::kernel_su::NONE).to_string());
+    let kmi = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[Row::new(l.pick(texts::kernel_su::KMI)).icon(BLUE, Icon::Layers).trail(Trail::Value(&kmi_value))],
+    );
+    out.extend(hits(&kmi.rows, &[Action::Open(Screen::KernelSuKmi)]));
+    y = kmi.bottom + t.m.card_gap;
+    let module_value = s
+        .kernel_su_ko
+        .as_deref()
+        .and_then(|path| Path::new(path).file_name().map(|name| name.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| l.pick(texts::kernel_su::BUILT_IN).to_string());
+    let module = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[Row::new(l.pick(texts::kernel_su::LOCAL_MODULE)).icon(BLUE, Icon::Layers).trail(Trail::Value(&module_value))],
+    );
+    out.extend(hits(&module.rows, &[Action::Open(Screen::KernelSuModule)]));
+    y = module.bottom + t.m.card_gap;
+
+    if let Some(job) = &s.kernel_su_job {
+        let (title, detail, done) = match &job.outcome {
+            None => (l.pick(texts::kernel_su::WORKING), picked.map(|k| format!("{} · {}", k.id, k.target)).unwrap_or_default(), None),
+            Some(KernelSuEnd::Failed(_)) => (l.pick(texts::kernel_su::FAILED), String::new(), Some(0.0)),
+            Some(KernelSuEnd::Installed { target, .. } | KernelSuEnd::Restored { target }) => {
+                (l.pick(texts::common::DONE), target.clone(), Some(1.0))
+            }
+        };
+        y = widgets::progress_card(&mut c, t, f, y, title, &detail, done);
+        if let Some(outcome) = &job.outcome {
+            let said = match outcome {
+                KernelSuEnd::Installed { target, backup, manager } => {
+                    format!("{} {target} · {backup} · {manager}", l.pick(texts::kernel_su::INSTALLED_TO))
+                }
+                KernelSuEnd::Restored { target } => format!("{} {target}", l.pick(texts::kernel_su::RESTORED)),
+                KernelSuEnd::Failed(why) => format!("{} {why}", l.pick(texts::kernel_su::FAILED)),
+            };
+            y = widgets::footnote(&mut c, t, f, y, &said);
         }
+        if let Some(version) = &job.fetched {
+            let said = format!("{} {version}", l.pick(texts::kernel_su::DOWNLOADED));
+            y = widgets::footnote(&mut c, t, f, y, &said);
+        }
+        if let Some(why) = &job.fallback {
+            let said = format!("{} {why}", l.pick(texts::kernel_su::FALLBACK));
+            y = widgets::footnote(&mut c, t, f, y, &said);
+        }
+        let y = widgets::footnote(&mut c, t, f, y, l.pick(texts::kernel_su::NOTE));
+        return Frame::new(t, fit(c, t, y), out, l.pick(texts::kernel_su::TITLE), top);
     }
-    Frame::new(t, fit(c, t, y), out, title, top)
+
+    let online = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[Row::new(l.pick(texts::kernel_su::ONLINE)).icon(BLUE, Icon::Globe).trail(Trail::Switch(s.kernel_su_online))],
+    );
+    out.extend(hits(&online.rows, &[Action::Toggle(Switch::KernelSuOnline)]));
+    y = online.bottom + t.m.card_gap;
+    y = widgets::footnote(&mut c, t, f, y, l.pick(texts::kernel_su::ONLINE_NOTE));
+
+    if status.has_backup {
+        let restore_target = status.backup_target.as_deref().or_else(|| picked.map(|k| k.target.as_str())).unwrap_or("boot");
+        let restore_label = texts::kernel_su::restore_target(l, restore_target);
+        let restore = widgets::list(&mut c, t, f, y, &[Row::new(&restore_label).icon(BLUE, Icon::Restore)]);
+        out.extend(hits(&restore.rows, &[Action::RestoreKernelSu]));
+        y = restore.bottom + t.m.card_gap;
+    }
+
+    let (label, danger) = confirm_label(Confirm::KernelSu, s);
+    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(18.0), label, danger, s.confirm);
+    out.push(Hit { rect: track, action: Action::Confirm(Confirm::KernelSu) });
+    y = track.y + track.h;
+    y = widgets::footnote(&mut c, t, f, y + t.m.dp(8.0), l.pick(texts::kernel_su::NOTE));
+    Frame::new(t, fit(c, t, y), out, l.pick(texts::kernel_su::TITLE), top)
 }
 
-/// Giving the data partition's files the SELinux labels the installed
-/// system's rules give them: what it does, and a swipe to start it; then
-/// how far it has come, a way to stop it, and how it ended.
+/// Magisk's boot patcher: the current slot, the target Magisk picks, and the
+/// swipe that writes it.
+pub fn magisk(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let top = t.m.content_top;
+    let mut out = Vec::new();
+    let status = match &s.magisk {
+        None => {
+            let y = widgets::footnote(&mut c, t, f, top, l.pick(texts::kernel_su::READING));
+            return Frame::new(t, fit(c, t, y), out, l.pick(texts::magisk::TITLE), top);
+        }
+        Some(Err(why)) => {
+            let mut row = Row::new(l.pick(texts::kernel_su::NOT_READ));
+            row.sub = Some(why.as_str());
+            let list = widgets::list(&mut c, t, f, top, &[row]);
+            return Frame::new(t, fit(c, t, list.bottom), out, l.pick(texts::magisk::TITLE), top);
+        }
+        Some(Ok(status)) => status,
+    };
+    let state = l.pick(if status.installed { texts::kernel_su::INSTALLED } else { texts::kernel_su::NOT_INSTALLED }).to_string();
+    let facts = [
+        (l.pick(texts::kernel_su::STATUS), state),
+        (l.pick(texts::fonts::VERSION), status.version.clone().unwrap_or_else(|| l.pick(texts::kernel_su::NONE).to_string())),
+        (l.pick(texts::kernel_su::TARGET), status.target.clone()),
+    ];
+    let mut y = widgets::info_card(&mut c, t, f, top, &facts);
+    y += t.m.dp(10.0);
+
+    if let Some(job) = &s.magisk_job {
+        let title = l.pick(texts::magisk::WORKING);
+        y = widgets::progress_card(&mut c, t, f, y, title, &status.target, None);
+        if let Some(outcome) = &job.outcome {
+            let said = match outcome {
+                KernelSuEnd::Installed { target, backup, manager } => {
+                    format!("{} {target} · {backup} · {manager}", l.pick(texts::kernel_su::INSTALLED_TO))
+                }
+                KernelSuEnd::Restored { target } => format!("{} {target}", l.pick(texts::kernel_su::RESTORED)),
+                KernelSuEnd::Failed(why) => format!("{} {why}", l.pick(texts::kernel_su::FAILED)),
+            };
+            y = widgets::footnote(&mut c, t, f, y, &said);
+        }
+        let y = widgets::footnote(&mut c, t, f, y, l.pick(texts::magisk::NOTE));
+        return Frame::new(t, fit(c, t, y), out, l.pick(texts::magisk::TITLE), top);
+    }
+
+    if status.has_backup {
+        let restore_target = status.backup_target.as_deref().unwrap_or(&status.target);
+        let restore_label = texts::kernel_su::restore_target(l, restore_target);
+        let restore = widgets::list(&mut c, t, f, y, &[Row::new(&restore_label).icon(BLUE, Icon::Restore)]);
+        out.extend(hits(&restore.rows, &[Action::RestoreMagisk]));
+        y = restore.bottom + t.m.card_gap;
+    }
+
+    let (label, danger) = confirm_label(Confirm::Magisk, s);
+    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(18.0), label, danger, s.confirm);
+    out.push(Hit { rect: track, action: Action::Confirm(Confirm::Magisk) });
+    y = track.y + track.h;
+    y = widgets::footnote(&mut c, t, f, y + t.m.dp(8.0), l.pick(texts::magisk::NOTE));
+    Frame::new(t, fit(c, t, y), out, l.pick(texts::magisk::TITLE), top)
+}
+
+/// The modules the phone's own system loads, each with its switch.
+pub fn modules(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let top = t.m.content_top;
+    let mut out = Vec::new();
+    let mut rows = Vec::new();
+    let mut opens = Vec::new();
+    match &s.modules {
+        None => rows.push(Row::new(l.pick(texts::modules::READING))),
+        Some(Err(why)) => {
+            let mut row = Row::new(l.pick(texts::modules::NOT_READ));
+            row.sub = Some(why.as_str());
+            rows.push(row);
+        }
+        Some(Ok(list)) if list.is_empty() => rows.push(Row::new(l.pick(texts::modules::EMPTY))),
+        Some(Ok(list)) => {
+            for (at, m) in list.iter().enumerate() {
+                let sub = match (m.editable, m.enabled, m.removing, m.pending, m.note.is_empty()) {
+                    (false, ..) => l.pick(texts::modules::READ_ONLY),
+                    (true, _, true, _, _) => l.pick(texts::modules::REMOVING),
+                    (true, true, false, true, _) => l.pick(texts::modules::PENDING),
+                    (true, false, false, _, _) => l.pick(texts::local::AVB_OFF),
+                    (true, true, false, false, false) => m.note.as_str(),
+                    (true, true, false, false, true) => m.about.as_str(),
+                };
+                let trail = if m.editable { Trail::Switch(m.enabled) } else { Trail::None };
+                rows.push(Row::new(&m.name).icon(BLUE, Icon::Layers).subtitle(sub).trail(trail));
+                opens.push(Action::ModuleOpen(at));
+            }
+        }
+    }
+    let list = widgets::list(&mut c, t, f, top, &rows);
+    out.extend(hits(&list.rows, &opens));
+    // The switch is part of the row that opens the module, so its own
+    // touch target goes over the row: the switch turns it off and on, the
+    // rest of the row opens it.
+    for (at, row) in list.rows.iter().enumerate() {
+        if matches!(s.modules.as_ref(), Some(Ok(list)) if list.get(at).is_some_and(|m| m.editable)) {
+            let w = t.m.dp(88.0);
+            out.push(Hit { rect: Rect::new(row.x + row.w - w, row.y, w, row.h), action: Action::ModuleToggle(at) });
+        }
+    }
+    let y = widgets::footnote(&mut c, t, f, list.bottom, l.pick(texts::modules::NOTE));
+    Frame::new(t, fit(c, t, y), out, l.pick(texts::modules::TITLE), top)
+}
+
+/// One module: what it says of itself, its switch, and its removal mark.
+pub fn module_info(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let top = t.m.content_top;
+    let at = s.module_at.unwrap_or(0);
+    let picked = match &s.modules {
+        Some(Ok(list)) => list.get(at),
+        _ => None,
+    };
+    let Some(m) = picked else {
+        return Frame::new(t, c, Vec::new(), l.pick(texts::modules::TITLE), top);
+    };
+    let state = match (m.enabled, m.removing) {
+        (true, true) => l.pick(texts::modules::REMOVING),
+        (true, false) => l.pick(texts::local::AVB_ON),
+        (false, _) => l.pick(texts::local::AVB_OFF),
+    };
+    let facts = [
+        (l.pick(texts::fonts::VERSION), m.note.clone()),
+        (l.pick(texts::kernel_su::STATUS), state.to_string()),
+        (l.pick(texts::common::LOCATION), format!("/data/adb/modules/{}", m.id)),
+    ];
+    let y = widgets::info_card(&mut c, t, f, top, &facts);
+    if !m.editable {
+        let y = widgets::footnote(&mut c, t, f, y + t.m.dp(10.0), l.pick(texts::modules::READ_ONLY));
+        return Frame::new(t, fit(c, t, y), Vec::new(), l.pick(texts::modules::TITLE), top);
+    }
+    let switch_label = l.pick(if m.enabled { texts::modules::TURN_OFF } else { texts::modules::TURN_ON });
+    let switched =
+        widgets::list(&mut c, t, f, y + t.m.dp(10.0), &[Row::new(switch_label).icon(BLUE, Icon::Layers).trail(Trail::Switch(m.enabled))]);
+    let remove_label = l.pick(if m.removing { texts::modules::KEEP } else { texts::modules::UNINSTALL });
+    let removed = widgets::list(
+        &mut c,
+        t,
+        f,
+        switched.bottom + t.m.card_gap,
+        &[Row::new(remove_label).icon(RED, Icon::Wipe).tint(t.pal.danger).trail(Trail::None)],
+    );
+    let mut out = hits(&switched.rows, &[Action::ModuleToggle(at)]);
+    out.extend(hits(&removed.rows, &[Action::ModuleRemove(at)]));
+    let y = widgets::footnote(&mut c, t, f, removed.bottom, l.pick(texts::modules::UNINSTALL_NOTE));
+    Frame::new(t, fit(c, t, y), out, l.pick(texts::modules::TITLE), top)
+}
+
+/// What flashing and decrypting have said, this phone's own details, and
+/// the output as a terminal shows it: plain lines on a card.
+
 pub fn relabel(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let mut c = page(cx);
@@ -2773,14 +3251,71 @@ pub fn files(cx: &Ctx) -> Frame {
         let (canvas, rects) = widgets::dock_bar(t, f, files::page(t), &[l.pick(texts::common::CANCEL), go]);
         Dock { canvas, hits: hits(&rects, &[Action::Unpick, Action::Paste]) }
     });
-    let button = Some((widgets::Glyph::Terminal, Action::TerminalHere));
-    let root = l.pick(texts::files::ROOT);
-    Frame { dock, button, ..listing(cx, &s.files, root, None, l.pick(texts::files::NONE), Action::OpenEntry, l.pick(texts::page::FILES)) }
+    let (top, skip) = if s.files.path.starts_with("/sdcard") {
+        (l.pick(texts::files::STORAGE_DEVICE), 1)
+    } else if s.files.path.starts_with("/mnt/usb") {
+        (l.pick(texts::place::USB_DRIVE), 2)
+    } else {
+        (l.pick(texts::files::ROOT), 0)
+    };
+    let title = if s.files.path.starts_with("/sdcard") {
+        l.pick(texts::files::MY_PHONE)
+    } else if s.files.path.starts_with("/mnt/usb") {
+        l.pick(texts::place::USB_DRIVE)
+    } else {
+        l.pick(texts::page::FILES)
+    };
+    let mut frame = listing(cx, &s.files, top, None, l.pick(texts::files::NONE), Action::OpenEntry, title, skip);
+    frame.dock = dock;
+    frame.tools = vec![
+        (widgets::Glyph::FolderPlus, Action::NewFolder),
+        (widgets::Glyph::Sliders, Action::Open(Screen::FileSort)),
+        (widgets::Glyph::Search, Action::FilesSearch),
+    ];
+    if s.new_folder {
+        let (dialog, caret) = files::new_folder_dialog(
+            t,
+            f,
+            l,
+            s.layer,
+            s.key_held(),
+            s.new_folder_rise,
+            s.new_folder_closing,
+            s.new_folder_default,
+            &s.new_name,
+            s.new_folder_cursor,
+        );
+        frame.dialog = Some(dialog);
+        frame.caret = Some(caret);
+    }
+    frame
 }
 
 /// A place's folders and the files in them that can be installed, to
 /// choose one. A USB drive's page waits for one to be plugged in, and the
 /// drive's files show as soon as it is.
+pub fn choose_ko(cx: &Ctx, place: Place) -> Frame {
+    let (s, l) = (cx.state, cx.state.lang);
+    let unreadable;
+    let absent = match (place, &s.usb_drive) {
+        (Place::UsbDrive, None) => Some((l.pick(texts::choose::NO_USB_DRIVE), l.pick(texts::choose::CONNECT_USB_DRIVE))),
+        (Place::UsbDrive, Some(UsbDrive::Unreadable(why))) => {
+            unreadable = texts::choose::usb_drive_format(l, why);
+            Some((l.pick(texts::usb_drive::UNREADABLE), unreadable.as_str()))
+        }
+        _ => None,
+    };
+    let empty = l.pick(texts::choose::NONE);
+    listing(cx, s.folder(Screen::ChooseKo(place)), place_name(l, place), absent, empty, Action::ChooseKoEntry, l.pick(texts::kernel_su::LOCAL_MODULE), 0)
+}
+
+/// A folder laid out as the stock file manager lays one out: the path as
+/// capsules from `top`, held under the bar once scrolled there, then the
+/// entries in one list on the plain page, each row drawn as it scrolls into
+/// view and touched for `action`. In place of the list, `absent` says why
+/// nothing of the folder can be shown, and `empty` that it holds nothing.
+#[allow(clippy::too_many_arguments)]
+
 pub fn choose(cx: &Ctx, place: Place) -> Frame {
     let (s, l) = (cx.state, cx.state.lang);
     let unreadable;
@@ -2793,7 +3328,7 @@ pub fn choose(cx: &Ctx, place: Place) -> Frame {
         _ => None,
     };
     let empty = l.pick(texts::choose::NONE);
-    listing(cx, s.folder(Screen::Choose(place)), place_name(l, place), absent, empty, Action::ChooseEntry, l.pick(texts::choose::TITLE))
+    listing(cx, s.folder(Screen::Choose(place)), place_name(l, place), absent, empty, Action::ChooseEntry, l.pick(texts::choose::TITLE), 0)
 }
 
 /// A folder laid out as the stock file manager lays one out: the path as
@@ -2801,6 +3336,7 @@ pub fn choose(cx: &Ctx, place: Place) -> Frame {
 /// entries in one list on the plain page, each row drawn as it scrolls into
 /// view and touched for `action`. In place of the list, `absent` says why
 /// nothing of the folder can be shown, and `empty` that it holds nothing.
+#[allow(clippy::too_many_arguments)]
 fn listing(
     cx: &Ctx,
     folder: &Folder,
@@ -2809,6 +3345,7 @@ fn listing(
     empty: &str,
     action: fn(usize) -> Action,
     title: &'static str,
+    skip: usize,
 ) -> Frame {
     let (t, f) = (cx.t, cx.f);
     let bg = files::page(t);
@@ -2828,7 +3365,7 @@ fn listing(
         }
         (None, Ok(entries)) => Some(files::rows(t, f, entries, action)),
     };
-    let pinned = Some(files::strip(t, f, top, &folder.path));
+    let pinned = Some(files::strip(t, f, top, &folder.path, skip));
     Frame { bg, rows, pinned, ..Frame::new(t, c, Vec::new(), title, t.m.dp(files::STRIP_TOP_DP)) }
 }
 
@@ -2836,17 +3373,8 @@ fn listing(
 /// drawn as the row comes into view.
 pub fn row(screen: Screen, cx: &Ctx, i: usize, c: &mut Canvas) {
     match screen {
-        Screen::RootModules => {
-            let (t, f, s) = (cx.t, cx.f, cx.state);
-            let module = &s.root_modules.as_ref().expect("the module list is open").as_ref().expect("the modules were read")[i];
-            let x = t.m.margin;
-            let width = t.m.w as f32 - 2.0 * x;
-            c.clear(t.pal.bg);
-            c.text_top(&f.heading, &module.name, x, t.m.dp(9.0), t.m.dp(17.0), t.pal.text, Some(width));
-            c.text_top(&f.value, root_status(s.lang, module), x, t.m.dp(34.0), t.m.dp(13.0), t.pal.subtitle, Some(width));
-        }
-        Screen::Files | Screen::Choose(_) => {
-            let folder = cx.state.folder(screen);
+        Screen::Files | Screen::Choose(_) | Screen::ChooseKo(_) | Screen::FileSearch => {
+            let folder = if screen == Screen::FileSearch { &cx.state.files } else { cx.state.folder(screen) };
             let entries = folder.entries.as_ref().expect("a folder listed draws its rows");
             files::row(c, cx.t, cx.f, cx.state.lang, &entries[i], folder.listed, cx.state.zone());
         }
@@ -2890,6 +3418,13 @@ pub fn file_info(cx: &Ctx) -> Frame {
         rows.push(Row::new(l.pick(if image { texts::files::FLASH } else { texts::page::INSTALL })));
         acts.push(Action::InstallEntry);
     }
+    if e.kind == FileKind::File && Path::new(&e.name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+        rows.push(Row::new(l.pick(texts::modules::INSTALL_ZIP)));
+        acts.push(Action::InstallAsModule);
+    }
+    // The list opens the text and code it knows by extension itself; a
+    // file it left here may still be text, so the editor is offered for
+    // every plain file and turns down what is not UTF-8.
     if e.kind == FileKind::File {
         rows.push(Row::new(l.pick(texts::files::EDIT)));
         acts.push(Action::EditEntry);
@@ -2960,6 +3495,26 @@ pub fn rename(cx: &Ctx) -> Frame {
     widgets::footnote(&mut c, t, f, y, l.pick(texts::files::RENAME_NOTE));
     keyboard_hits(&mut c, t, f, s, l.pick(texts::common::DONE), &mut out);
     Frame { caret: Some(caret), ..Frame::new(t, c, out, l.pick(texts::files::RENAME), top) }
+}
+
+fn places(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = page(cx);
+    let top = t.m.content_top;
+    let mut rows = vec![Row::new(l.pick(texts::place::STORAGE)).trail(Trail::None)];
+    if s.usb_drive.is_some() {
+        rows.push(Row::new(l.pick(texts::place::USB_DRIVE)).trail(Trail::None));
+    }
+    rows.push(Row::new(l.pick(texts::files::ROOT)).trail(Trail::None));
+    let list = widgets::list(&mut c, t, f, top, &rows);
+    let acts: Vec<Action> = (0..rows.len()).map(Action::OpenPlace).collect();
+    Frame::new(
+        t,
+        c,
+        hits(&list.rows, &acts),
+        l.pick(texts::files::PLACES),
+        top,
+    )
 }
 
 /// The folder an entry goes to already holds its name: what to do.
@@ -3148,6 +3703,69 @@ pub fn time_zones(cx: &Ctx, region: Region) -> Frame {
     let list = widgets::list(&mut c, t, f, top, &rows);
     let picks: Vec<Action> = zones.iter().map(|&at| Action::TimeZone(at)).collect();
     Frame::new(t, fit(c, t, list.bottom), hits(&list.rows, &picks), l.pick(region.name()), top)
+/// The file manager's search page: a field at the top, the folder's matching
+/// entries below it, and the keys at the foot.
+pub fn file_search(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let m = &t.m;
+    let mut c = page(cx);
+    let mut out = Vec::new();
+    let top = m.content_top;
+    let field = widgets::search_field(
+        &mut c,
+        t,
+        f,
+        m.dp(48.0),
+        m.w as f32 - m.dp(96.0),
+        m.back_cy,
+        &s.files_query,
+        l.pick(texts::files::SEARCH),
+    );
+    out.push(Hit {
+        rect: field.field,
+        action: Action::FilesSearch,
+    });
+    if let Some(clear) = field.clear {
+        out.push(Hit {
+            rect: clear,
+            action: Action::ClearFilesSearch,
+        });
+    }
+    let rows_top = field.field.y + field.field.h + m.dp(12.0);
+    let rows = match &s.files.entries {
+        Ok(entries) if !entries.is_empty() => {
+            Some(files::rows_at(t, f, entries, Action::OpenEntry, rows_top))
+        }
+        _ => None,
+    };
+    let h = widgets::keyboard_height(t) as u32;
+    let mut keys = Canvas::new(m.w, h);
+    let caps = widgets::keyboard(
+        &mut keys,
+        t,
+        f,
+        s.lang,
+        0.0,
+        s.layer,
+        s.key_held(),
+        l.pick(texts::search::SEARCH),
+        false,
+    );
+    let bottom = m.h as f32 - h as f32;
+    out.extend(caps.into_iter().map(|(mut rect, cap)| {
+        rect.y += bottom;
+        Hit {
+            rect,
+            action: Action::Type(cap),
+        }
+    }));
+    Frame {
+        header: false,
+        rows,
+        keyboard: Some(keys),
+        caret: Some(field.caret),
+        ..Frame::new(t, c, out, l.pick(texts::files::SEARCH), top)
+    }
 }
 
 /// Saving the logs, as a bug report asks for them.

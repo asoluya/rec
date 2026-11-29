@@ -18,6 +18,8 @@ pub enum Switch {
     Vibrate,
     /// Offer internal storage to a computer over USB.
     FileTransfer,
+    /// Serve the shared storage over the WLAN.
+    FileServe,
     /// Compress a backup.
     Compress,
     /// Read a backup back once it is written.
@@ -25,6 +27,8 @@ pub enum Switch {
     /// Run a zip's install script only if the zip was signed with one of
     /// the phone's update keys.
     Signature,
+    /// Merge an update in recovery right after it is written.
+    MergeAfter,
     /// Write Skyward back into the recovery partitions an install writes
     /// over.
     KeepRecovery,
@@ -36,6 +40,41 @@ pub enum Switch {
     /// Keep the screen lock that opens the user's files for the starts
     /// that follow, so it need not be typed at each start.
     Remember,
+    /// Write dm-verity on the AVB page.
+    AvbVerity,
+    /// Write the bootloader's verification on the AVB page.
+    AvbVerification,
+    /// Fetch the latest KernelSU release for the next install.
+    KernelSuOnline,
+}
+
+/// Which root manager patches the new slot after an install. Only one may
+/// be installed, so only one may be chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoRoot {
+    #[default]
+    None,
+    KernelSu,
+    Magisk,
+}
+
+impl AutoRoot {
+    pub fn name(self) -> &'static str {
+        match self {
+            AutoRoot::None => "none",
+            AutoRoot::KernelSu => "kernelsu",
+            AutoRoot::Magisk => "magisk",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<AutoRoot> {
+        match name {
+            "none" => Some(AutoRoot::None),
+            "kernelsu" => Some(AutoRoot::KernelSu),
+            "magisk" => Some(AutoRoot::Magisk),
+            _ => None,
+        }
+    }
 }
 
 /// How long the screen stays on with nothing touched, in milliseconds, in

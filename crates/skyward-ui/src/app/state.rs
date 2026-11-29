@@ -31,12 +31,23 @@ pub struct State {
     /// The time, in Unix seconds and to the minute, at which the time zone
     /// pages tell how far each zone is from UTC.
     pub now: i64,
+    /// How the file manager orders the entries of a folder.
+    pub sort: SortKey,
+    pub sort_desc: bool,
+    /// What the file manager's search field holds, and whether its keys
+    /// are up.
+    pub files_query: String,
+    pub files_search: bool,
     pub vibrate: bool,
     /// How strongly the motor taps, from 0 at the slider's left end to 1
     /// at its right.
     pub vibration: f32,
     /// A computer connected over USB is offered internal storage.
     pub file_transfer: bool,
+    /// The owner's shared storage is served over the WLAN, read-only.
+    pub file_serve: bool,
+    /// The address the shared storage is served at, once the server runs.
+    pub file_serve_url: Option<String>,
     pub reboot: usize,
     /// What the wipe page has chosen, by place in [`WIPES`].
     pub wipe: [bool; WIPES.len()],
@@ -95,9 +106,44 @@ pub struct State {
     /// The slot picked on the slot page to start next; with none picked,
     /// the page shows the one the boot control starts next.
     pub next_slot: Option<Slot>,
-    pub root_modules: Option<Result<Vec<RootModule>, String>>,
-    pub root_module_id: Option<String>,
-    pub root_change: Option<RootChange>,
+    /// What KernelSU and the phone say, and the KMI chosen to write.
+    pub kernel_su: Option<Result<KernelSuStatus, String>>,
+    pub kernel_su_kmi: Option<usize>,
+    /// A `kernelsu.ko` the user chose rather than the one the KMI names.
+    pub kernel_su_ko: Option<String>,
+    /// The KernelSU install fetches the latest release from GitHub rather
+    /// than using the payloads carried in the recovery.
+    pub kernel_su_online: bool,
+    /// Writing KernelSU, or how it last ended.
+    pub kernel_su_job: Option<KernelSuJob>,
+    /// What Magisk and the phone say, and writing it.
+    pub magisk: Option<Result<MagiskStatus, String>>,
+    pub magisk_job: Option<KernelSuJob>,
+    /// The modules the phone's own system loads, read when the page opens.
+    pub modules: Option<Result<Vec<ModuleRow>, String>>,
+    /// The module the detail page shows, by its place in the list.
+    pub module_at: Option<usize>,
+    /// An update installed from the pages patches the new slot's boot with
+    /// the chosen root manager.
+    pub auto_root: AutoRoot,
+    /// An update applied from the install page is merged there and then,
+    /// rather than left for the system to merge after its first start.
+    pub merge_after: bool,
+    /// The folders a `kernelsu.ko` is chosen in, apart from the ones the
+    /// installer's chooser shows.
+    pub ko_storage: Folder,
+    pub ko_drive: Folder,
+    /// What the slot's vbmeta says, once read.
+    pub avb: Option<Result<AvbStatus, String>>,
+    pub avb_verity: bool,
+    pub avb_verification: bool,
+    /// How the last write went, or why it did not happen.
+    pub avb_notice: Option<String>,
+    /// Whether the phone's bootloader takes the flags this page writes.
+    pub avb_writable: bool,
+    /// Whether its own verification may be turned off; dm-verity is not
+    /// this one.
+    pub avb_verification_writable: bool,
     /// The phone has what a second system needs: boot and init_boot
     /// partitions in both slots, which a switch writes, and recovery
     /// partitions apart from them, which keep Skyward through it.
@@ -148,8 +194,15 @@ pub struct State {
     /// The entry picked to copy or move, while a folder for it is looked
     /// for.
     pub clip: Option<Clip>,
-    /// What is typed as an entry's new name.
+    /// What is typed as an entry's new name, and whether the file manager's
+    /// new-folder dialog is up over it, and how far it still has to rise.
     pub new_name: String,
+    /// Where the cursor stands in `new_name`, as a byte index.
+    pub new_folder_cursor: usize,
+    pub new_folder: bool,
+    pub new_folder_closing: bool,
+    pub new_folder_default: bool,
+    pub new_folder_rise: f32,
     /// The text file the editor page shows, as typed so far.
     pub editor: Option<Editor>,
     /// Deleting the entry the file page shows, or the backup the restore
@@ -217,9 +270,15 @@ impl Default for State {
             time_zone: listed(FIRST_ZONE).expect("the first zone is one listed"),
             system_zone: None,
             now: 0,
+            sort: SortKey::Name,
+            sort_desc: false,
+            files_query: String::new(),
+            files_search: false,
             vibrate: true,
             vibration: SLIDER_START,
             file_transfer: true,
+            file_serve: false,
+            file_serve_url: None,
             reboot: 0,
             wipe: [false; WIPES.len()],
             cache_partition: false,
@@ -247,9 +306,25 @@ impl Default for State {
             logs_to: 0,
             boot_slots: None,
             next_slot: None,
-            root_modules: None,
-            root_module_id: None,
-            root_change: None,
+            kernel_su: None,
+            kernel_su_kmi: None,
+            kernel_su_ko: None,
+            kernel_su_online: false,
+            kernel_su_job: None,
+            magisk: None,
+            magisk_job: None,
+            modules: None,
+            module_at: None,
+            auto_root: AutoRoot::None,
+            merge_after: false,
+            ko_storage: Folder::new(""),
+            ko_drive: Folder::new(""),
+            avb: None,
+            avb_verity: true,
+            avb_verification: true,
+            avb_notice: None,
+            avb_writable: true,
+            avb_verification_writable: true,
             dual_boot: false,
             systems: None,
             system_pick: None,
@@ -272,6 +347,11 @@ impl Default for State {
             asked: Asked::default(),
             clip: None,
             new_name: String::new(),
+            new_folder_cursor: 0,
+            new_folder: false,
+            new_folder_closing: false,
+            new_folder_default: false,
+            new_folder_rise: 0.0,
             editor: None,
             asking_delete: false,
             clash: None,
@@ -315,6 +395,8 @@ impl State {
             Screen::Files => &self.files,
             Screen::Choose(Place::Storage) => &self.storage,
             Screen::Choose(Place::UsbDrive) => &self.drive,
+            Screen::ChooseKo(Place::Storage) => &self.ko_storage,
+            Screen::ChooseKo(Place::UsbDrive) => &self.ko_drive,
             other => unreachable!("{other:?} lists no folder"),
         }
     }
@@ -324,6 +406,8 @@ impl State {
             Screen::Files => &mut self.files,
             Screen::Choose(Place::Storage) => &mut self.storage,
             Screen::Choose(Place::UsbDrive) => &mut self.drive,
+            Screen::ChooseKo(Place::Storage) => &mut self.ko_storage,
+            Screen::ChooseKo(Place::UsbDrive) => &mut self.ko_drive,
             other => unreachable!("{other:?} lists no folder"),
         }
     }

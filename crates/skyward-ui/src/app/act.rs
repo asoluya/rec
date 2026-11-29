@@ -3,11 +3,41 @@
 use super::*;
 
 impl App {
+    /// The runtime read the slot's vbmeta flags: the switches take them.
+    pub fn set_avb(&mut self, status: Result<AvbStatus, String>) {
+        if let Ok(status) = &status {
+            self.state.avb_verity = status.verity;
+            self.state.avb_verification = status.verification;
+        }
+        self.state.avb = Some(status);
+        self.refresh();
+    }
+
+    /// A write of the vbmeta flags ended: the page says how, and reads the
+    /// flags again where it went.
+    pub fn avb_changed(&mut self, result: Result<AvbStatus, String>, now: u64) {
+        match &result {
+            Ok(_) => self.state.avb_notice = Some(self.state.lang.pick(texts::local::AVB_WRITTEN).to_string()),
+            Err(why) => self.state.avb_notice = Some(why.clone()),
+        }
+        self.set_avb(result);
+        self.wake(now);
+    }
+
     /// Carry out a tapped control.
     pub(super) fn act(&mut self, action: Action, now: u64) -> Vec<Effect> {
         let l = self.state.lang;
+        if self.state.new_folder_closing
+            && matches!(action, Action::Type(_) | Action::MoveCaret(_) | Action::NewFolderConfirm)
+        {
+            return Vec::new();
+        }
         match action {
             Action::Open(s) => {
+                if s == Screen::Avb {
+                    self.state.avb = None;
+                    self.state.avb_notice = None;
+                }
                 if s == Screen::Search && self.screen() == Screen::Home {
                     // The bar moves up from where it stands unfolded: a
                     // page easing there for the keys gets there at once.
@@ -19,11 +49,13 @@ impl App {
                 } else {
                     self.open(s);
                 }
-                return self.arrive_at(s);
+                let mut fx = self.arrive_at(s);
+                if s == Screen::Avb {
+                    fx.push(Effect::ReadAvb);
+                }
+                return fx;
             }
             Action::OpenData => return self.open_data(),
-            Action::OpenRootModule(at) => self.open_root_module(at),
-            Action::ChooseRootChange(change) => self.choose_root_change(change),
             Action::Skip => {
                 self.leave(true);
                 if self.stack.len() > 1 {
@@ -35,6 +67,7 @@ impl App {
                 self.refresh();
             }
             Action::Back | Action::CloseSearch => return self.back(now),
+            Action::Nothing => {}
             Action::Theme { dark } => {
                 if self.state.dark != dark {
                     self.state.dark = dark;
@@ -81,14 +114,37 @@ impl App {
                 return vec![Effect::Remember(false)];
             }
             Action::Toggle(switch) => {
+                if matches!(switch, Switch::AvbVerity | Switch::AvbVerification) {
+                    let on = match switch {
+                        Switch::AvbVerity => self.state.avb_verity,
+                        Switch::AvbVerification => self.state.avb_verification,
+                        _ => false,
+                    };
+                    // Turning a check back on restores the flag bytes the
+                    // bootloader signed; turning one off is what leaves this
+                    // phone at the bootloader.
+                    let blocked = on
+                        && (!self.state.avb_writable
+                            || (switch == Switch::AvbVerification && !self.state.avb_verification_writable));
+                    if blocked {
+                        let why = if self.state.avb_writable { texts::local::AVB_VERITY_ONLY } else { texts::local::AVB_UNSUPPORTED };
+                        self.say(l.pick(why), now);
+                        return Vec::new();
+                    }
+                }
                 let on = match switch {
                     Switch::Vibrate => &mut self.state.vibrate,
                     Switch::FileTransfer => &mut self.state.file_transfer,
+                    Switch::FileServe => &mut self.state.file_serve,
+                    Switch::KernelSuOnline => &mut self.state.kernel_su_online,
                     Switch::Compress => &mut self.state.compress,
                     Switch::Verify => &mut self.state.verify,
                     Switch::Signature => &mut self.state.check_signature,
+                    Switch::MergeAfter => &mut self.state.merge_after,
                     Switch::KeepRecovery => &mut self.state.keep_recovery,
                     Switch::ShowPassword => &mut self.state.show_password,
+                    Switch::AvbVerity => &mut self.state.avb_verity,
+                    Switch::AvbVerification => &mut self.state.avb_verification,
                     Switch::Wlan | Switch::SystemTimeZone | Switch::Remember => unreachable!("the switch is turned above"),
                 };
                 *on = !*on;
@@ -210,6 +266,7 @@ impl App {
                 let size = self.state.file.as_ref().expect("the file page shows an entry").size;
                 return self.install_opened(self.entry_path(), size, now);
             }
+            Action::InstallAsModule => return vec![Effect::ModuleInstall { path: self.entry_path() }],
             Action::SaveText => {
                 let ed = self.state.editor.as_ref().expect("the editor page shows a file");
                 return vec![Effect::SaveText { path: ed.path.clone(), text: ed.text() }];
@@ -269,6 +326,91 @@ impl App {
             }
             Action::ScreenOff(k) => {
                 self.state.screen_off = k;
+                self.refresh();
+            }
+            Action::SortKey(k) => {
+                if let Some(key) = SORT_KEYS.get(k).copied()
+                    && self.state.sort != key
+                {
+                    self.set_sort(key, self.state.sort_desc);
+                }
+            }
+            Action::SortOrder(desc) => {
+                if self.state.sort_desc != desc {
+                    self.set_sort(self.state.sort, desc);
+                }
+            }
+            Action::FilesSearch => {
+                if self.screen() == Screen::Files {
+                    self.state.files_query.clear();
+                    self.state.files.set_query("");
+                    self.state.files_search = true;
+                    self.open(Screen::FileSearch);
+                }
+            }
+            Action::NewFolder => {
+                if self.screen() == Screen::Files {
+                    self.state.new_name = l.pick(texts::files::NEW_FOLDER).to_string();
+                    self.state.new_folder_cursor = self.state.new_name.len();
+                    self.state.layer = Layer::Letters;
+                    self.state.new_folder = true;
+                    self.state.new_folder_closing = false;
+                    self.state.new_folder_default = true;
+                    self.state.new_folder_rise = 1000.0;
+                    self.folder_open = Some(Spring::new(now, 1000.0, 0.0, 0.26));
+                    self.folder_close = None;
+                    self.fling = None;
+                    self.bounce = None;
+                    self.seek = None;
+                    self.pull = 0.0;
+                    self.refresh();
+                }
+            }
+            Action::NewFolderConfirm => return self.make_folder(now),
+            Action::MoveCaret(at) => {
+                if self.state.new_folder && !self.state.new_folder_closing {
+                    let mut at = at.min(self.state.new_name.len());
+                    while at > 0 && !self.state.new_name.is_char_boundary(at) {
+                        at -= 1;
+                    }
+                    self.state.new_folder_default = false;
+                    self.state.new_folder_cursor = at;
+                    self.edits += 1;
+                    self.refresh();
+                }
+            }
+            Action::OpenPlace(i) => {
+                let mut places = vec!["/sdcard"];
+                if self.state.usb_drive.is_some() {
+                    places.push(USB_DRIVE);
+                }
+                places.push("/");
+                if let Some(path) = places.get(i) {
+                    self.state.files_query.clear();
+                    self.state.files_search = false;
+                    self.state.new_folder = false;
+                    self.state.new_folder_closing = false;
+                    self.state.new_folder_default = false;
+                    self.state.new_folder_cursor = 0;
+                    self.state.new_name.clear();
+                    self.state.new_folder_rise = 0.0;
+                    self.folder_open = None;
+                    self.folder_close = None;
+                    self.leave(true);
+                    self.stack.pop();
+                    self.settle_page();
+                    return vec![Effect::ReadDir((*path).into())];
+                }
+            }
+            Action::CloseFilesSearch => {
+                if self.state.files_search {
+                    self.state.files_search = false;
+                    self.refresh();
+                }
+            }
+            Action::ClearFilesSearch => {
+                self.state.files_query.clear();
+                self.state.files.set_query("");
                 self.refresh();
             }
             Action::TimeZone(k) => {
@@ -368,6 +510,11 @@ impl App {
                     FileKind::Folder { .. } | FileKind::Link { folder: true, .. } => {
                         let scroll = self.top().1;
                         self.state.files.leave(scroll);
+                        if self.screen() == Screen::FileSearch {
+                            self.leave(true);
+                            self.stack.pop();
+                            self.settle_page();
+                        }
                         return vec![Effect::ReadDir(self.state.files.inside(&entry.name))];
                     }
                     FileKind::File if matches!(files::file_type(&entry.name), FileType::Text | FileType::Code) => {
@@ -412,11 +559,34 @@ impl App {
                     FileKind::Special => unreachable!("a place lists no special files"),
                 }
             }
+            Action::ChooseKoEntry(i) => {
+                let screen = self.screen();
+                let Screen::ChooseKo(place) = screen else { unreachable!("only a place's folder is chosen into a module") };
+                let folder = self.state.folder(screen);
+                let entry = folder.entry(i).clone();
+                let path = folder.inside(&entry.name);
+                match entry.kind {
+                    FileKind::Folder { .. } | FileKind::Link { folder: true, .. } => {
+                        let scroll = self.top().1;
+                        self.state.folder_mut(screen).leave(scroll);
+                        return vec![Effect::ReadKoPlace(place, path)];
+                    }
+                    FileKind::File | FileKind::Link { folder: false, .. } => {
+                        if std::path::Path::new(&entry.name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ko")) {
+                            self.state.kernel_su_ko = Some(path);
+                            return self.back(now);
+                        }
+                        self.say(l.pick(texts::kernel_su::NOT_KO), now);
+                    }
+                    FileKind::Special => unreachable!("a place lists no special files"),
+                }
+            }
             Action::OpenAncestor(depth) => {
                 let screen = self.screen();
                 if let Some(path) = self.state.folder(screen).ancestor(depth) {
                     return vec![match screen {
                         Screen::Choose(place) => Effect::ReadPlace(place, path),
+                        Screen::ChooseKo(place) => Effect::ReadKoPlace(place, path),
                         _ => Effect::ReadDir(path),
                     }];
                 }
@@ -592,17 +762,122 @@ impl App {
                     return vec![Effect::StopSkywardUpdate];
                 }
             }
+            Action::KernelSuKmi(at) => {
+                self.set_kernel_su_kmi(at);
+                return self.back(now);
+            }
+            Action::KernelSuModuleBuiltIn => {
+                self.state.kernel_su_ko = None;
+                self.refresh();
+            }
+            Action::RestoreKernelSu => {
+                if self.state.data != Data::Open {
+                    self.say(l.pick(texts::kernel_su::NO_DATA), now);
+                } else if self.state.kernel_su_job.as_ref().is_some_and(|j| j.outcome.is_none()) {
+                    self.say(l.pick(texts::kernel_su::BUSY), now);
+                } else {
+                    self.kernel_su_started();
+                    return vec![Effect::RestoreKernelSu];
+                }
+            }
+            Action::RestoreMagisk => {
+                if self.state.data != Data::Open {
+                    self.say(l.pick(texts::kernel_su::NO_DATA), now);
+                } else if self.state.magisk_job.as_ref().is_some_and(|j| j.outcome.is_none()) {
+                    self.say(l.pick(texts::kernel_su::BUSY), now);
+                } else {
+                    self.magisk_started();
+                    return vec![Effect::RestoreMagisk];
+                }
+            }
+            Action::ModuleOpen(at) => {
+                if self.state.modules.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|list| at < list.len())) {
+                    self.open_module(at);
+                    self.open(Screen::ModuleInfo);
+                    return self.arrive_at(Screen::ModuleInfo);
+                }
+            }
+            Action::ModuleToggle(at) => {
+                if let Some(Ok(list)) = &self.state.modules
+                    && let Some(module) = list.get(at).filter(|module| module.editable)
+                {
+                    return vec![Effect::ModuleSwitch { id: module.id.clone(), on: !module.enabled }];
+                }
+            }
+            Action::ModuleRemove(at) => {
+                if let Some(Ok(list)) = &self.state.modules
+                    && let Some(module) = list.get(at).filter(|module| module.editable)
+                {
+                    return vec![Effect::ModuleRemove { id: module.id.clone(), on: !module.removing }];
+                }
+            }
+            Action::SetAutoRoot(root) => {
+                self.state.auto_root = if self.state.auto_root == root { AutoRoot::None } else { root };
+                self.refresh();
+            }
             Action::Unavailable(text) => self.say(text, now),
         }
         Vec::new()
     }
 
+    /// Put every folder the file manager shows in the same order.
+    fn set_sort(&mut self, key: SortKey, desc: bool) {
+        self.state.sort = key;
+        self.state.sort_desc = desc;
+        for screen in [
+            Screen::Files,
+            Screen::Choose(Place::Storage),
+            Screen::Choose(Place::UsbDrive),
+            Screen::ChooseKo(Place::Storage),
+            Screen::ChooseKo(Place::UsbDrive),
+        ] {
+            self.state.folder_mut(screen).sort(key, desc);
+        }
+        self.refresh();
+    }
+
+    /// Make the folder the new-folder dialog names, accepting `/` for a
+    /// path below the folder shown or an absolute one.
+    fn make_folder(&mut self, now: u64) -> Vec<Effect> {
+        let l = self.state.lang;
+        let name = self.state.new_name.trim_end_matches('/').to_string();
+        let probe = name.trim_start_matches('/');
+        if probe.is_empty() {
+            self.say(l.pick(texts::toast::ENTER_NAME), now);
+            return Vec::new();
+        }
+        let valid = std::path::Path::new(probe)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+        if !valid {
+            self.say(l.pick(texts::files::NEW_FOLDER_NOTE), now);
+            return Vec::new();
+        }
+        let taken = !name.contains('/')
+            && self
+                .state
+                .files
+                .entries
+                .as_ref()
+                .is_ok_and(|entries| entries.iter().any(|e| e.name == name));
+        if taken {
+            self.say_taken(now);
+            return Vec::new();
+        }
+        vec![Effect::Mkdir { path: self.state.files.path.clone(), name }]
+    }
+
     /// The text the keyboard types into on this page.
     fn typing(&mut self) -> &mut String {
+        if self.state.new_folder {
+            return &mut self.state.new_name;
+        }
         match self.screen() {
             Screen::Search => &mut self.state.search,
+            Screen::Files => &mut self.state.files_query,
             Screen::Decrypt => &mut self.state.code,
             Screen::Rename => &mut self.state.new_name,
+            Screen::FileSearch => &mut self.state.files_query,
             Screen::WlanPassword => &mut self.state.password,
             Screen::WlanAdd => {
                 let a = self.state.adding.as_mut().expect("the page adds a network");
@@ -619,33 +894,71 @@ impl App {
     /// opens the first result of a search, and runs a terminal's command.
     fn type_key(&mut self, cap: Cap, now: u64) -> Vec<Effect> {
         let (l, layer) = (self.state.lang, self.state.layer);
+        if self.state.new_folder
+            && self.state.new_folder_default
+            && matches!(cap, Cap::Char(_) | Cap::Space | Cap::Backspace)
+        {
+            self.state.new_name.clear();
+            self.state.new_folder_cursor = 0;
+            self.state.new_folder_default = false;
+        }
         match cap {
             Cap::Char(ch) => {
                 let shifted = self.state.layer == Layer::Shifted;
-                self.typing().push(if shifted { ch.to_ascii_uppercase() } else { ch });
+                if self.state.new_folder {
+                    let ch = if shifted { ch.to_ascii_uppercase() } else { ch };
+                    let at = self.state.new_folder_cursor.min(self.state.new_name.len());
+                    self.state.new_name.insert(at, ch);
+                    self.state.new_folder_cursor = at + ch.len_utf8();
+                } else {
+                    self.typing().push(if shifted { ch.to_ascii_uppercase() } else { ch });
+                }
                 self.edits += 1;
                 if shifted {
                     self.state.layer = Layer::Letters;
                 }
             }
             Cap::Space => {
-                self.typing().push(' ');
+                if self.state.new_folder {
+                    let at = self.state.new_folder_cursor.min(self.state.new_name.len());
+                    self.state.new_name.insert(at, ' ');
+                    self.state.new_folder_cursor = at + 1;
+                } else {
+                    self.typing().push(' ');
+                }
                 self.edits += 1;
             }
             Cap::Backspace => {
-                self.typing().pop();
+                if self.state.new_folder {
+                    let at = self.state.new_folder_cursor.min(self.state.new_name.len());
+                    if let Some((prev, _)) = self.state.new_name[..at].char_indices().next_back() {
+                        self.state.new_name.replace_range(prev..at, "");
+                        self.state.new_folder_cursor = prev;
+                    }
+                } else {
+                    self.typing().pop();
+                }
                 self.edits += 1;
             }
             Cap::Shift => {
                 self.state.layer = if self.state.layer == Layer::Shifted { Layer::Letters } else { Layer::Shifted };
             }
             Cap::Show(layer) => self.state.layer = layer,
+            Cap::Hide => {}
             Cap::Enter => match self.screen() {
                 Screen::Search => {
                     if let Some(first) = search::find_on(&self.state.search, l, |screen| self.state.offers(screen)).first() {
                         return self.act(Action::Open(first.screen), now);
                     }
                 }
+                Screen::Files if self.state.new_folder => return self.make_folder(now),
+                Screen::Files => {
+                    self.state.files_search = false;
+                    self.state.files_query.clear();
+                    self.state.files.set_query("");
+                    self.refresh();
+                }
+                Screen::FileSearch => {}
                 Screen::Decrypt if self.state.code.is_empty() => self.say(l.pick(texts::toast::ENTER_LOCK), now),
                 Screen::Decrypt => {
                     let code = std::mem::take(&mut self.state.code);
@@ -716,7 +1029,10 @@ impl App {
         }
         // What is typed shows above the keyboard, which stays as it was
         // while its keys do.
-        if matches!(cap, Cap::Char(_) | Cap::Space | Cap::Backspace) && self.state.layer == layer {
+        if matches!(self.screen(), Screen::Files | Screen::FileSearch) {
+            self.state.files.set_query(&self.state.files_query);
+            self.refresh();
+        } else if matches!(cap, Cap::Char(_) | Cap::Space | Cap::Backspace) && self.state.layer == layer {
             let t = self.theme();
             self.refresh_rows(0, (t.m.h as f32 - widgets::keyboard_height(&t)).floor() as u32);
         } else {
@@ -807,7 +1123,70 @@ impl App {
                 (Some(Ok(slots)), _) => self.say(&texts::toast::slot_already_next(l, slots.active.letter()), now),
                 _ => self.say(l.pick(texts::slot::UNREADABLE), now),
             },
-            Confirm::RootModule => fx.extend(self.confirm_root_change()),
+            Confirm::KernelSu => {
+                let unlocked = self
+                    .state
+                    .kernel_su
+                    .as_ref()
+                    .is_some_and(|s| s.as_ref().is_ok_and(|s| s.unlocked));
+                let other = self.state.magisk.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.installed));
+                let other_busy = self.state.magisk_job.as_ref().is_some_and(|j| j.outcome.is_none());
+                if other {
+                    self.say(l.pick(texts::root::OTHER_ROOT), now);
+                } else if other_busy {
+                    self.say(l.pick(texts::magisk::BUSY), now);
+                } else if !unlocked {
+                    self.say(l.pick(texts::kernel_su::LOCKED), now);
+                } else if self.state.data != Data::Open {
+                    self.say(l.pick(texts::kernel_su::NO_DATA), now);
+                } else if self.state.kernel_su_job.as_ref().is_some_and(|j| j.outcome.is_none()) {
+                    self.say(l.pick(texts::kernel_su::BUSY), now);
+                } else if let Some(kmi) = self.kernel_su_kmi().map(|k| k.id.clone()) {
+                    self.kernel_su_started();
+                    let module = self.state.kernel_su_ko.clone();
+                    let effect = if self.state.kernel_su_online {
+                        Effect::InstallKernelSuLatest { kmi, module }
+                    } else {
+                        Effect::InstallKernelSu { kmi, module }
+                    };
+                    fx.push(effect);
+                }
+            }
+            Confirm::Magisk => {
+                let unlocked = self.state.magisk.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.unlocked));
+                let other = self.state.kernel_su.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.installed));
+                let other_busy = self.state.kernel_su_job.as_ref().is_some_and(|j| j.outcome.is_none());
+                if other {
+                    self.say(l.pick(texts::root::OTHER_ROOT), now);
+                } else if other_busy {
+                    self.say(l.pick(texts::kernel_su::BUSY), now);
+                } else if !unlocked {
+                    self.say(l.pick(texts::kernel_su::LOCKED), now);
+                } else if self.state.data != Data::Open {
+                    self.say(l.pick(texts::kernel_su::NO_DATA), now);
+                } else if self.state.magisk_job.as_ref().is_some_and(|j| j.outcome.is_none()) {
+                    self.say(l.pick(texts::magisk::BUSY), now);
+                } else {
+                    self.magisk_started();
+                    fx.push(Effect::InstallMagisk);
+                }
+            }
+            Confirm::Avb => {
+                let unlocked = self.state.avb.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.unlocked));
+                if !self.state.avb_writable && (!self.state.avb_verity || !self.state.avb_verification) {
+                    self.state.avb_notice = Some(l.pick(texts::local::AVB_UNSUPPORTED).to_string());
+                    self.refresh();
+                } else if !self.state.avb_verification_writable && !self.state.avb_verification {
+                    self.state.avb_notice = Some(l.pick(texts::local::AVB_VERITY_ONLY).to_string());
+                    self.refresh();
+                } else if unlocked {
+                    fx.push(Effect::SetAvb { verity: self.state.avb_verity, verification: self.state.avb_verification });
+                } else {
+                    let why = l.pick(texts::local::AVB_LOCKED_REFUSAL);
+                    self.state.avb_notice = Some(why.to_string());
+                    self.refresh();
+                }
+            }
             Confirm::FactoryReset => fx.push(Effect::FactoryReset),
             Confirm::Merge => {
                 if self.state.update == Standing::Waiting {
@@ -924,5 +1303,46 @@ mod tests {
         app.touch(Touch::Up, &f, 0);
         assert_eq!(app.state.held, None);
         assert_eq!(app.state.search, "q");
+    }
+
+    #[test]
+    fn a_phone_whose_bootloader_checks_vbmeta_can_only_have_its_checks_turned_on() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Avb, W, H, PPD);
+        app.state.avb_writable = false;
+        app.set_avb(Ok(AvbStatus { partition: "vbmeta_b".into(), verity: false, verification: true, unlocked: true }));
+        assert!(app.act(Action::Toggle(Switch::AvbVerification), 0).is_empty(), "a check is not turned off here");
+        assert!(app.state.avb_verification);
+        assert!(app.act(Action::Toggle(Switch::AvbVerity), 0).is_empty());
+        assert!(app.state.avb_verity, "a check already off is turned back on");
+        assert_eq!(
+            app.confirmed(Confirm::Avb, 0),
+            vec![Effect::SetAvb { verity: true, verification: true }],
+            "the original flag bytes are put back"
+        );
+        let mut c = crate::Canvas::new(W, H);
+        app.compose(&mut c, &f, &i, "12:00", 0);
+    }
+
+    #[test]
+    fn a_phone_whose_bootloader_checks_the_boot_image_may_still_turn_verity_off() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Avb, W, H, PPD);
+        app.state.avb_verification_writable = false;
+        app.set_avb(Ok(AvbStatus { partition: "vbmeta_b".into(), verity: true, verification: true, unlocked: true }));
+        let frame = app.frame(&f, &i);
+        assert!(frame.hits.iter().any(|hit| hit.action == Action::Toggle(Switch::AvbVerity)));
+        assert!(!frame.hits.iter().any(|hit| hit.action == Action::Toggle(Switch::AvbVerification)), "boot verification is a status, not a control");
+        assert!(app.act(Action::Toggle(Switch::AvbVerification), 0).is_empty(), "boot verification is not turned off here");
+        assert!(app.state.avb_verification);
+        assert!(app.act(Action::Toggle(Switch::AvbVerity), 0).is_empty());
+        assert!(!app.state.avb_verity, "dm-verity is turned off");
+        assert_eq!(
+            app.confirmed(Confirm::Avb, 0),
+            vec![Effect::SetAvb { verity: false, verification: true }],
+            "the verity flag alone is written"
+        );
+        let mut c = crate::Canvas::new(W, H);
+        app.compose(&mut c, &f, &i, "12:00", 0);
     }
 }
