@@ -2732,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-root"
-version = "0.5.1"
+version = "0.5.2"
 
 [[package]]
 name = "skyward-sys"

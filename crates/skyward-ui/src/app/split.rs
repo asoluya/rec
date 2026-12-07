@@ -31,7 +31,21 @@ pub(super) fn sidebar_section(screen: Screen, restore_job: bool) -> Option<Scree
         | Screen::Filesystems
         | Screen::Filesystem
         | Screen::PartWork
-        | Screen::Logs => Some(Screen::Advanced),
+        | Screen::Logs
+        | Screen::Places
+        | Screen::FileSearch
+        | Screen::FileSort
+        | Screen::Avb
+        | Screen::Root
+        | Screen::KernelSu
+        | Screen::KernelSuKmi
+        | Screen::KernelSuModule
+        | Screen::ChooseKo(_)
+        | Screen::Magisk
+        | Screen::Modules
+        | Screen::ModuleInfo
+        | Screen::Packages
+        | Screen::PackageFolder => Some(Screen::Advanced),
         Screen::Settings
         | Screen::ScreenOff
         | Screen::Language

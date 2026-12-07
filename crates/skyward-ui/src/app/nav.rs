@@ -102,7 +102,7 @@ impl App {
     /// In the file manager, back climbs a folder until it reaches the root,
     /// and in a place, until it reaches the place's top.
     pub(super) fn back(&mut self, now: u64) -> Vec<Effect> {
-        let (l, mut fx) = (self.state.lang, Vec::new());
+        let mut fx = Vec::new();
         if self.state.new_folder {
             self.close_new_folder(now);
             return fx;
@@ -182,13 +182,13 @@ impl App {
             Screen::KernelSu => {
                 if self.state.kernel_su_job.as_ref().is_some_and(|j| j.outcome.is_none()) {
                     self.say(l.pick(texts::kernel_su::BUSY), now);
-                    return fx;
+                    return false;
                 }
             }
             Screen::Magisk => {
                 if self.state.magisk_job.as_ref().is_some_and(|j| j.outcome.is_none()) {
                     self.say(l.pick(texts::magisk::BUSY), now);
-                    return fx;
+                    return false;
                 }
             }
             Screen::ModuleInfo => self.state.module_at = None,
@@ -228,8 +228,9 @@ impl App {
                 }
             }
             Screen::ChooseKo(place) => {
-                if let Some(up) = self.state.folder(Screen::ChooseKo(place)).up() {
-                    return vec![Effect::ReadKoPlace(place, up)];
+                if climb && let Some(up) = self.state.folder(Screen::ChooseKo(place)).up() {
+                    fx.push(Effect::ReadKoPlace(place, up));
+                    return false;
                 }
             }
             // Back from a folder of a source climbs it first, as in a
@@ -241,16 +242,18 @@ impl App {
                 if let Some(at) = self.state.pkg_source {
                     if self.state.pkg_path == sources::source(at).landing {
                         self.pkg_to_sources();
-                        return Vec::new();
+                        return false;
                     }
                     if sources::parent(at, &self.state.pkg_path).is_some() {
-                        return self.pkg_up();
+                        fx.extend(self.pkg_up());
+                        return false;
                     }
                 }
             }
             Screen::PackageFolder => {
                 if let Some(up) = self.state.pkg_folder.up() {
-                    return vec![Effect::ReadPkgFolder(up)];
+                    fx.push(Effect::ReadPkgFolder(up));
+                    return false;
                 }
                 // Leaving without choosing puts the package down.
                 self.state.pkg_picked = None;
