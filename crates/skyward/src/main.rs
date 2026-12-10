@@ -612,7 +612,11 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         steps
             .into_iter()
             .filter(|step| match step {
-                skyward_programs::secure::Step::ServeElements => false,
+                // The recovery serves the secure elements itself (OMAPI) unless
+                // this phone's configuration leaves the element's or the
+                // weaver's programs out: NXP's weaver reaches its element
+                // through that service, and without it cannot read its slots.
+                skyward_programs::secure::Step::ServeElements => cannot_run_here.is_empty(),
                 // 驱动加载不看它服务哪个接口：留着，让安全元件那边自己决定。
                 skyward_programs::secure::Step::Drive(_) => true,
                 skyward_programs::secure::Step::Start(program) => {
@@ -641,7 +645,7 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     for what in &left_out {
         skyward_sys::kmsg(&format!("{what} is left out: it cannot run in a recovery on this phone"))?;
     }
-    if served {
+    if served && !cannot_run_here.is_empty() {
         skyward_sys::kmsg("the secure element is left to the phone's own system, not served here")?;
     }
     // What either service directory has to know of, it has to know before
