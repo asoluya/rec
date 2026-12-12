@@ -91,7 +91,9 @@ impl App {
     /// before, the editor's text to the lines before.
     pub(super) fn scroll_rows(&mut self, rows: isize) {
         if self.screen() == Screen::Editor {
-            self.state.editor.as_mut().expect("the editor page shows a file").scroll(-rows);
+            let ed = self.state.editor.as_mut().expect("the editor page shows a file");
+            ed.scroll(-rows);
+            ed.bubble = false;
             self.refresh_text();
         } else if let Some(term) = self.term.as_mut() {
             term.scroll(rows);
@@ -129,16 +131,10 @@ mod tests {
     #[test]
     fn the_bars_round_button_darkens_under_a_finger_on_the_frames_drawn() {
         let (f, i) = (fonts(), info());
-        let mut app = App::new(Screen::Editor, W, H, PPD);
-        app.text_opened(&f, "/data/adb/a.txt".into(), Ok(Some(b"a".to_vec())), 0);
-        app.state
-            .editor
-            .as_mut()
-            .expect("the editor page shows a file")
-            .insert('b');
-        app.refresh();
+        let mut app = App::new(Screen::Files, W, H, PPD);
+        app.set_files("/data/adb".into(), Ok(vec![entry("a.txt", FileKind::File)]), LISTED);
         let t = app.theme();
-        let (cx, cy, _) = widgets::button_disc(&t);
+        let (cx, cy, _) = widgets::button_disc(&t, 0);
         let k = (((cy - t.m.dp(5.0)) as u32 * W + (cx + t.m.dp(5.0)) as u32) * 4) as usize;
         let mut c = Canvas::new(W, H);
         let mut pixel = |app: &mut App, now: u64| {
@@ -146,11 +142,25 @@ mod tests {
             app.compose(&mut c, &f, &i, "12:00", now);
             c.data[k..k + 4].to_vec()
         };
-        let (x, y) = widgets::button_rect(&t).centre();
+        let (x, y) = widgets::button_rect(&t, 0).centre();
         let rest = pixel(&mut app, 0);
-        app.touch(Touch::Down(x, y), &f, 100);
+        app.touch(Touch::Down(0, x, y), &f, 100);
         assert_ne!(pixel(&mut app, 100), rest, "held down, its disc darkens");
-        assert_eq!(app.touch(Touch::Up, &f, 150), vec![Effect::SaveText { path: "/data/adb/a.txt".into(), text: "ba".into() }]);
+        assert_eq!(app.touch(Touch::Up(0), &f, 150), vec![Effect::StartShell("/data/adb".into())]);
+        for now in (150..1000).step_by(8) {
+            pixel(&mut app, now);
+        }
+        assert_eq!(app.screen(), Screen::Terminal, "the terminal slides in");
+        app.text_opened(&f, "/data/adb/a.txt".into(), Ok(Some(b"a".to_vec())), 1000);
+        app.state.editor.as_mut().expect("the editor page shows a file").insert('b');
+        app.refresh();
+        for now in (1000..1500).step_by(8) {
+            pixel(&mut app, now);
+        }
+        let (x, y) = widgets::button_rect(&t, 1).centre();
+        app.touch(Touch::Down(0, x, y), &f, 1500);
+        pixel(&mut app, 1500);
+        assert_eq!(app.touch(Touch::Up(0), &f, 1550), vec![Effect::SaveText { path: "/data/adb/a.txt".into(), bytes: b"ba".to_vec() }]);
     }
 
     #[test]
@@ -163,9 +173,9 @@ mod tests {
         app.term_output(many.as_bytes());
         let (card, pitch) = app.frame(&f, &i).scrollback.expect("the terminal's screen scrolls back");
         let (x, y) = (card.x + card.w / 2.0, card.y + card.h / 3.0);
-        app.touch(Touch::Down(x, y), &f, 0);
-        app.touch(Touch::Move(x, y + pitch * 5.5), &f, 10);
-        app.touch(Touch::Up, &f, 20);
+        app.touch(Touch::Down(0, x, y), &f, 0);
+        app.touch(Touch::Move(0, x, y + pitch * 5.5), &f, 10);
+        app.touch(Touch::Up(0), &f, 20);
         assert_eq!(app.term.as_ref().expect("the shell started").screen().scrollback(), 5, "down shows five older rows");
         assert_eq!(app.top().1, 0.0, "the page itself stays put");
     }

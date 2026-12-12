@@ -218,21 +218,21 @@ mod tests {
         let mut screen = Canvas::new(W, H);
         app.compose(&mut screen, &f, &i, "12:00", 0);
         while app.draw_ahead(&f, &i) {}
-        app.touch(Touch::Down(700.0, 2400.0), &f, 500);
-        app.touch(Touch::Move(700.0, 1800.0), &f, 800);
-        app.touch(Touch::Move(700.0, 1200.0), &f, 1100);
-        app.touch(Touch::Up, &f, 1200);
+        app.touch(Touch::Down(0, 700.0, 2400.0), &f, 500);
+        app.touch(Touch::Move(0, 700.0, 1800.0), &f, 800);
+        app.touch(Touch::Move(0, 700.0, 1200.0), &f, 1100);
+        app.touch(Touch::Up(0), &f, 1200);
         app.compose(&mut screen, &f, &i, "12:00", 2000);
         while app.draw_ahead(&f, &i) {}
         // A real finger: down on the K90PM row, held past the moment
         // the row starts darkening, composed as the runtime composes,
         // then up.
         let (x, y) = spot(&mut app, &f, &i, Action::PackageEntry(13));
-        app.touch(Touch::Down(x, y), &f, 3000);
+        app.touch(Touch::Down(0, x, y), &f, 3000);
         app.compose(&mut screen, &f, &i, "12:00", 3000);
         app.compose(&mut screen, &f, &i, "12:00", 3000 + ROW_PRESS_DELAY_MS);
         app.compose(&mut screen, &f, &i, "12:00", 3000 + ROW_PRESS_DELAY_MS + 30);
-        let fx = app.touch(Touch::Up, &f, 3200);
+        let fx = app.touch(Touch::Up(0), &f, 3200);
         assert_eq!(fx, vec![Effect::ListPackages { source: 0, path: LANDING.into() }]);
         // The page while the folder is being read: its heading is the
         // folder's own path now, and it stands far shorter than the
@@ -277,11 +277,11 @@ mod tests {
         let mut screen = Canvas::new(W, H);
         app.compose(&mut screen, &f, &i, "12:00", 0);
         let (x, y) = spot(&mut app, &f, &i, Action::PackageEntry(1));
-        app.touch(Touch::Down(x, y), &f, 1000);
+        app.touch(Touch::Down(0, x, y), &f, 1000);
         app.compose(&mut screen, &f, &i, "12:00", 1000);
         app.compose(&mut screen, &f, &i, "12:00", 1000 + ROW_PRESS_DELAY_MS);
         app.compose(&mut screen, &f, &i, "12:00", 1000 + ROW_PRESS_DELAY_MS + 30);
-        let fx = app.touch(Touch::Up, &f, 1200);
+        let fx = app.touch(Touch::Up(0), &f, 1200);
         assert_eq!(fx, vec![Effect::ListPackages { source: 0, path: "/139YunCloud/→[包]新机型".into() }]);
         // The reading page, far shorter, while the row fades back.
         for now in [1200, 1250, 1350, 1500] {
@@ -432,19 +432,19 @@ mod device_geometry {
         assert_eq!(app.frame.as_ref().map(|fr| fr.canvas.h), Some(3834), "the folder page stands taller than the screen");
         while app.draw_ahead(&f, &i) {}
         // Scroll to the bottom and back, composing as the runtime does.
-        app.touch(Touch::Down(600.0, 2000.0), &f, 500);
-        app.touch(Touch::Move(600.0, 900.0), &f, 800);
-        app.touch(Touch::Move(600.0, 300.0), &f, 1100);
-        app.touch(Touch::Up, &f, 1200);
+        app.touch(Touch::Down(0, 600.0, 2000.0), &f, 500);
+        app.touch(Touch::Move(0, 600.0, 900.0), &f, 800);
+        app.touch(Touch::Move(0, 600.0, 300.0), &f, 1100);
+        app.touch(Touch::Up(0), &f, 1200);
         app.compose(&mut screen, &f, &i, "12:00", 2000);
         while app.draw_ahead(&f, &i) {}
         // Hold the K90PM row down past its darkening, then lift.
         let (x, y) = spot(&mut app, &f, &i, Action::PackageEntry(13));
-        app.touch(Touch::Down(x, y), &f, 3000);
+        app.touch(Touch::Down(0, x, y), &f, 3000);
         app.compose(&mut screen, &f, &i, "12:00", 3000);
         app.compose(&mut screen, &f, &i, "12:00", 3000 + ROW_PRESS_DELAY_MS);
         app.compose(&mut screen, &f, &i, "12:00", 3000 + ROW_PRESS_DELAY_MS + 30);
-        let fx = app.touch(Touch::Up, &f, 3200);
+        let fx = app.touch(Touch::Up(0), &f, 3200);
         assert_eq!(fx, vec![Effect::ListPackages { source: 0, path: "/139YunCloud/→[包]新机型/K90PM".into() }]);
         for now in [3200, 3250, 3350, 3500] {
             app.compose(&mut screen, &f, &i, "12:00", now);
